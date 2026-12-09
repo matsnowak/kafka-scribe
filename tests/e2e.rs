@@ -1175,6 +1175,40 @@ async fn dry_run_needs_no_brokers_and_sends_nothing() {
     assert_eq!(message_count(&target), 0);
 }
 
+/// Needs no broker. An interrupted replay must exit even though its input, a
+/// pipe that is still open, has nothing more to give.
+#[test]
+#[ignore = "needs Kafka: just e2e"]
+fn an_interrupted_replay_does_not_wait_for_its_idle_input() {
+    let mut child = command(&["replay", "-", "--topic", "anything", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Held open and never written to.
+    let input = child.stdin.take().unwrap();
+    thread::sleep(Duration::from_secs(1));
+
+    let interrupted = Instant::now();
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if interrupted.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("kscribe was still waiting for its input 10 s after the interrupt");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130));
+    drop(input);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Kafka: just e2e"]
 async fn rate_limits_replay_to_messages_per_second() {

@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overruled is reported.
 - `kscribe replay` and `kscribe capture` no longer create a missing topic when
   the user's properties set `allow.auto.create.topics=true`.
+- `kscribe replay` no longer accepts a JSON array as a record. `[]` used to
+  decode as a record with a null key and value, so a dry run approved it and a
+  real replay sent a tombstone. A record and each of its headers must be a
+  JSON object, as the format says.
+- `kscribe replay -` exits when it is interrupted while its input is idle.
+  Before, it printed its summary and then stayed alive until the input closed.
+- `kscribe replay` notices a failed delivery while it waits for the next line
+  of a piped input, instead of when that line arrives.
+- An undecodable line is reported once; the reason was printed twice.
 - `kscribe replay`: a record the broker refuses is no longer followed by later
   records on the same partition. The producer now runs with librdkafka's
   gapless guarantee and drops queued records as soon as the first failure is
