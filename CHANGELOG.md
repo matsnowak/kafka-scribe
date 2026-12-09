@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the refused one and left a gap. A paced replay (`--speed`, `--rate`)
   now notices a failure while it waits instead of at the next record.
 
+### Security
+
+- `kscribe stats`: control characters in keys, header names and topic names
+  are printed as escapes (`\u{1b}`) in the text report. Before, a message key
+  holding terminal escape sequences was written to the terminal as is. The
+  `--json` report was not affected.
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a
