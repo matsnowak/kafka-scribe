@@ -26,7 +26,7 @@ futures = "0.3"
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 # librdkafka is built from source and linked statically, with TLS (and therefore
 # SASL/SCRAM) and every compression codec a broker may hand us.
-rdkafka = { version = "0.39", features = ["cmake-build", "ssl-vendored", "zstd", "libz-static", "tracing"] }
+rdkafka = { version = "0.40", features = ["cmake-build", "ssl-vendored", "zstd", "libz-static", "tracing"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
