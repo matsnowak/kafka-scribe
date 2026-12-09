@@ -241,6 +241,11 @@ and replayed unchanged, which is what a faithful replay needs.
   followed by later ones on its partition. A record that times out can be:
   records queued behind it may already be on their way when the timeout is
   noticed.
+- **A few properties cannot be changed.** A properties file shared with
+  another client may ask to commit offsets or to create topics. kscribe keeps
+  `enable.auto.commit`, `enable.auto.offset.store` and
+  `allow.auto.create.topics` off whatever the file says, and prints a warning
+  for each value it overrules.
 - **Null keys with `--partition key`** go to a random partition, where a Java
   producer would use its sticky partitioner.
 - **An unavailable partition** makes a bounded capture wait for it. Interrupt

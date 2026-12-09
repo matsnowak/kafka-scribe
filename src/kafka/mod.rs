@@ -32,8 +32,13 @@ pub struct ClientOptions {
 
 impl ClientOptions {
     /// Builds a client configuration: bootstrap servers, then `defaults`, then
-    /// the user's properties, so the user always has the last word.
-    fn config(&self, defaults: &[(&str, &str)]) -> ClientConfig {
+    /// the user's properties, then `pinned`.
+    ///
+    /// The user has the last word on defaults. Pinned properties are the ones
+    /// a promise of the tool rests on (never commit, never create a topic), so
+    /// a properties file shared with another client cannot switch them off. A
+    /// user value that is overruled is reported.
+    fn config(&self, defaults: &[(&str, &str)], pinned: &[(&str, &str)]) -> ClientConfig {
         let mut config = ClientConfig::new();
         config.set("bootstrap.servers", &self.brokers);
         config.set("client.id", "kscribe");
@@ -42,6 +47,13 @@ impl ClientOptions {
         }
         for (name, value) in &self.properties {
             config.set(name, value);
+        }
+        for (name, value) in pinned {
+            let theirs = self.properties.iter().rev().find(|(n, _)| n == name);
+            if let Some((_, theirs)) = theirs.filter(|(_, theirs)| theirs != value) {
+                tracing::warn!("ignoring `{name}={theirs}`: kscribe always uses `{name}={value}`");
+            }
+            config.set(*name, *value);
         }
         config
     }
@@ -289,9 +301,31 @@ mod tests {
             properties: vec![("enable.idempotence".into(), "false".into())],
             timeout: Duration::from_secs(1),
         };
-        let config = options.config(&[("enable.idempotence", "true"), ("acks", "all")]);
+        let config = options.config(&[("enable.idempotence", "true"), ("acks", "all")], &[]);
         assert_eq!(config.get("enable.idempotence"), Some("false"));
         assert_eq!(config.get("acks"), Some("all"));
         assert_eq!(config.get("bootstrap.servers"), Some("localhost:9092"));
+    }
+
+    #[test]
+    fn pinned_properties_win_over_the_users() {
+        let options = ClientOptions {
+            brokers: "localhost:9092".into(),
+            properties: vec![
+                ("enable.auto.commit".into(), "true".into()),
+                ("linger.ms".into(), "50".into()),
+            ],
+            timeout: Duration::from_secs(1),
+        };
+        let config = options.config(
+            &[("linger.ms", "5")],
+            &[
+                ("enable.auto.commit", "false"),
+                ("allow.auto.create.topics", "false"),
+            ],
+        );
+        assert_eq!(config.get("enable.auto.commit"), Some("false"));
+        assert_eq!(config.get("allow.auto.create.topics"), Some("false"));
+        assert_eq!(config.get("linger.ms"), Some("50"));
     }
 }

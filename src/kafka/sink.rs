@@ -44,17 +44,22 @@ impl KafkaSink {
     pub fn connect(client: &ClientOptions, topic: &str) -> anyhow::Result<Self> {
         let context = QuietContext::default();
         let producer: FutureProducer<QuietContext> = client
-            .config(&[
-                ("enable.idempotence", "true"),
-                // Without this an idempotent producer recovers from a refused
-                // batch by sending the later ones again, which leaves a gap in
-                // the partition. With it the producer stops instead.
-                ("enable.gapless.guarantee", "true"),
-                ("allow.auto.create.topics", "false"),
-                // The Java client's default, so `--partition key` lands records
-                // where a JVM producer would.
-                ("partitioner", "murmur2_random"),
-            ])
+            .config(
+                &[
+                    ("enable.idempotence", "true"),
+                    // Without this an idempotent producer recovers from a
+                    // refused batch by sending the later ones again, which
+                    // leaves a gap in the partition. With it the producer
+                    // stops instead.
+                    ("enable.gapless.guarantee", "true"),
+                    // The Java client's default, so `--partition key` lands
+                    // records where a JVM producer would.
+                    ("partitioner", "murmur2_random"),
+                ],
+                // Replaying into a misspelt topic must not create it, and the
+                // metadata lookup below is enough to do so.
+                &[("allow.auto.create.topics", "false")],
+            )
             .create_with_context(context.clone())
             .map_err(|e| describe(&e).context("creating the Kafka producer"))?;
 
