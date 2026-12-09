@@ -16,6 +16,38 @@ fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether the line names the `rdkafka` crate as an identifier: `rdkafka::x`,
+/// `use rdkafka;`, `extern crate rdkafka`, `use rdkafka as k`. The word
+/// "librdkafka" in a message does not count.
+fn names_rdkafka(line: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices("rdkafka").any(|(at, name)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + name.len()..].chars().next();
+        !before.is_some_and(word) && !after.is_some_and(word)
+    })
+}
+
+#[test]
+fn the_rdkafka_check_sees_every_way_of_naming_the_crate() {
+    for line in [
+        "use rdkafka::consumer::Consumer;",
+        "use rdkafka;",
+        "extern crate rdkafka;",
+        "use rdkafka as kafka;",
+        "let c: rdkafka::ClientConfig = todo!();",
+    ] {
+        assert!(names_rdkafka(line), "{line}");
+    }
+    for line in [
+        "tracing::debug!(target: \"librdkafka\", \"x\");",
+        "let rdkafka_like = 1;",
+        "let text = \"see librdkafka's CONFIGURATION.md\";",
+    ] {
+        assert!(!names_rdkafka(line), "{line}");
+    }
+}
+
 /// ADR 0005: only `src/kafka/` may depend on the Kafka client.
 #[test]
 fn only_the_kafka_module_imports_rdkafka() {
@@ -31,7 +63,7 @@ fn only_the_kafka_module_imports_rdkafka() {
             fs::read_to_string(path)
                 .unwrap()
                 .lines()
-                .any(|line| !line.trim_start().starts_with("//") && line.contains("rdkafka::"))
+                .any(|line| !line.trim_start().starts_with("//") && names_rdkafka(line))
         })
         .collect();
     assert!(

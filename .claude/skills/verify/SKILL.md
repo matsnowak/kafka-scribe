@@ -26,8 +26,10 @@ just kafka-up
 ```
 
 This waits for the health check. The broker listens on `localhost:19092` and
-has topic auto-creation off. If port 19092 is taken, another checkout's broker
-is probably running: reuse it rather than starting a second one.
+allows topic auto-creation, like a stock broker, so that a test which checks
+kscribe creates no topic cannot pass because the broker refused. If port
+19092 is taken, another checkout's broker is probably running: reuse it rather
+than starting a second one.
 
 Do not run `just kafka-down` if you did not start the broker in this session.
 
@@ -135,3 +137,7 @@ verbatim for failures.
   end-to-end test with a record a compacted topic refuses to see it. When a
   change touches delivery or ordering, add or run an e2e test that makes the
   broker refuse something.
+- A check can pass for the wrong reason. The "never creates a topic" test ran
+  on a broker that refused auto-creation, and the architecture check matched
+  only `rdkafka::`. For a test that guards a promise, break the promise once
+  by hand (an `-X` override, a one-line edit) and see the test fail.
