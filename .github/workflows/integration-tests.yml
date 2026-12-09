@@ -54,7 +54,7 @@ jobs:
         run: mkdir -p target/test-results
 
       - name: Run integration tests with coverage
-        uses: nick-fields/retry@v2
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 10
           max_attempts: 3
