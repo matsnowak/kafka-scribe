@@ -69,5 +69,18 @@ three `.sha256` files.
   `almalinux:8`, `alpine:3`); `file kscribe` should say statically linked.
 - For 0.1.0 the `Cargo.toml` version already matched, so the release pull
   request changed `CHANGELOG.md` only. Check before editing `Cargo.toml`.
-- The release workflow has only been validated by a dry run so far. On the
-  first real tag, read the whole run log and record here whatever needed fixing.
+- The first real tag (v0.1.0) needed no change to the workflow: the release
+  was created from the changelog section and all three archives and checksums
+  were attached. Check the result by downloading an archive, comparing its
+  SHA-256 with the `.sha256` file and running `kscribe --version`.
+- GitHub's macOS arm64 runners can be out of capacity. A job then sits in the
+  queue for fifteen minutes and is cancelled with "The job was not acquired by
+  Runner of type hosted". That is not a code failure: rerun it with
+  `gh run rerun <run> --failed`. If it happens to the release run, the Linux
+  archives are already attached and the rerun adds the macOS one.
+- Notes for a first release describe what the tool does. Entries collected
+  under "Unreleased" as fixes to code that was never released belong in the
+  "Added" bullets of that release, not in a "Fixed" section.
+- Before the dry run, round-trip a few hundred records through the test broker
+  with the artifact itself, not with a local build: capture, replay into a
+  second topic, capture again and compare.
