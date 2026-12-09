@@ -22,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::env;
 
 use kafka_scribe::record::Record;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
@@ -486,6 +487,11 @@ async fn a_wrong_password_fails_promptly_and_says_authentication() {
 // Replay
 // ---------------------------------------------------------------------------
 
+fn test_password(user: &str) -> String {
+    let key = format!("KSCRIBE_TEST_PASSWORD_{}", user.to_uppercase());
+    env::var(key).unwrap_or_else(|_| format!("{user}-secret"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the secured broker: just e2e-secured"]
 async fn topic_acls_alone_are_enough_to_replay() {
@@ -495,14 +501,19 @@ async fn topic_acls_alone_are_enough_to_replay() {
     let input = write_capture_file(&dir, 4);
 
     let mut args = strings(&["replay", input.to_str().unwrap(), "--topic", &topic]);
-    args.extend(sasl_args("writer", "writer-secret"));
+    args.extend(sasl_args("writer", &test_password("writer")));
     let outcome = finish(kscribe(&args));
     eprintln!("replay stderr:\n{}", outcome.stderr);
     outcome.assert_success();
 
     assert_eq!(message_count(&topic), 4);
     // Read them back as admin to check the content.
-    let (check, file) = capture(&dir, "check", &topic, &sasl_args("admin", "admin-secret"));
+    let (check, file) = capture(
+        &dir,
+        "check",
+        &topic,
+        &sasl_args("admin", &test_password("admin")),
+    );
     check.assert_success();
     assert_numbered(&read_capture(&file), 4);
 }
@@ -516,7 +527,7 @@ async fn replay_without_write_permission_fails_and_writes_nothing() {
     let input = write_capture_file(&dir, 3);
 
     let mut args = strings(&["replay", input.to_str().unwrap(), "--topic", &topic]);
-    args.extend(sasl_args("reader", "reader-secret"));
+    args.extend(sasl_args("reader", &test_password("reader")));
     let outcome = finish(kscribe(&args));
     eprintln!("replay without Write, stderr: {}", outcome.stderr);
     outcome.assert_failure();
