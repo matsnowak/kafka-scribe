@@ -11,7 +11,7 @@ repository = "https://github.com/matsnowak/kafka-scribe"
 homepage = "https://github.com/matsnowak/kafka-scribe"
 keywords = ["kafka", "cli", "replay", "capture", "debugging"]
 categories = ["command-line-utilities", "development-tools::debugging"]
-exclude = ["/.github", "/.claude", "/docs", "/tests", "/docker-compose.yml", "/justfile"]
+include = ["/src", "/README.md", "/LICENSE", "/CHANGELOG.md", "/docs/format.md"]
 
 [[bin]]
 name = "kscribe"
