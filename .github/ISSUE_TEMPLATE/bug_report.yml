@@ -1,0 +1,47 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: kscribe version
+      description: Output of `kscribe --version`.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Ubuntu 24.04 x86_64, macOS 15 arm64
+    validations:
+      required: true
+  - type: input
+    id: broker
+    attributes:
+      label: Broker type and version
+      description: Apache Kafka, Redpanda, MSK, Confluent Cloud, etc.
+      placeholder: Apache Kafka 3.7
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command
+      description: Remove passwords, tokens and other secrets before pasting.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the full output and any error message. Do not paste production message data.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
