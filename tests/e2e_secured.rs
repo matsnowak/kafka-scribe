@@ -10,7 +10,8 @@
 //! ```
 //!
 //! `KSCRIBE_TEST_SECURED_BROKERS` overrides the broker address. The users are
-//! `admin` (super user), `reader` and `writer`, with password `<name>-secret`.
+//! `admin` (super user), `reader` and `writer`. Their passwords are written
+//! down once, in `docker-compose.secured.yml`, and read from there.
 //! Tests set ACLs with `kafka-acls.sh` inside the container, so `docker` must
 //! be on the path. Every topic is named `sec-<test>-<pid>-<nanos>`, and every
 //! ACL is scoped to such a topic, so runs never collide.
@@ -42,6 +43,24 @@ fn brokers() -> String {
     std::env::var("KSCRIBE_TEST_SECURED_BROKERS").unwrap_or_else(|_| "localhost:19093".to_owned())
 }
 
+/// The password of a test user, read from the broker's own configuration so
+/// that it is written down in one place.
+fn password(user: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docker-compose.secured.yml");
+    let compose = std::fs::read_to_string(path).unwrap();
+    let marker = format!("user_{user}=\"");
+    let start = compose
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no user `{user}` in {path}"))
+        + marker.len();
+    compose[start..].split('"').next().unwrap().to_owned()
+}
+
+/// A password the broker will refuse for `user`.
+fn wrong_password(user: &str) -> String {
+    format!("{}-wrong", password(user))
+}
+
 /// A client configuration that signs in as `user`.
 fn client_config_as(user: &str, password: &str) -> ClientConfig {
     let mut config = ClientConfig::new();
@@ -55,7 +74,7 @@ fn client_config_as(user: &str, password: &str) -> ClientConfig {
 }
 
 fn admin_config() -> ClientConfig {
-    client_config_as("admin", "admin-secret")
+    client_config_as("admin", &password("admin"))
 }
 
 fn meta_consumer() -> BaseConsumer {
@@ -331,7 +350,7 @@ async fn topic_acls_alone_are_enough_to_capture() {
     acl("reader", &topic, &["Describe", "Read"]);
     let dir = TempDir::new().unwrap();
 
-    let (outcome, file) = capture(&dir, "a", &topic, &sasl_args("reader", "reader-secret"));
+    let (outcome, file) = capture(&dir, "a", &topic, &sasl_args("reader", &password("reader")));
     outcome.assert_success();
     assert_numbered(&read_capture(&file), 5);
     assert!(outcome.stderr.contains("captured 5"), "{}", outcome.stderr);
@@ -342,11 +361,14 @@ async fn topic_acls_alone_are_enough_to_capture() {
     let properties = dir.path().join("reader.properties");
     std::fs::write(
         &properties,
-        "# test credentials\n\
-         security.protocol=SASL_PLAINTEXT\n\
-         sasl.mechanism=PLAIN\n\
-         sasl.username=reader\n\
-         sasl.password=reader-secret\n",
+        format!(
+            "# test credentials\n\
+             security.protocol=SASL_PLAINTEXT\n\
+             sasl.mechanism=PLAIN\n\
+             sasl.username=reader\n\
+             sasl.password={}\n",
+            password("reader")
+        ),
     )
     .unwrap();
     let args = strings(&["-F", properties.to_str().unwrap()]);
@@ -372,7 +394,7 @@ async fn follow_with_topic_acls_alone_receives_new_records_and_stops_on_sigint()
     let file = dir.path().join("follow.jsonl");
 
     let mut args = strings(&["capture", &topic, "--follow", "-o", file.to_str().unwrap()]);
-    args.extend(sasl_args("reader", "reader-secret"));
+    args.extend(sasl_args("reader", &password("reader")));
     let mut child = kscribe(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -447,7 +469,7 @@ async fn capture_of_a_topic_without_acls_fails_with_a_clear_message() {
         &dir,
         "denied",
         &topic,
-        &sasl_args("reader", "reader-secret"),
+        &sasl_args("reader", &password("reader")),
     );
     eprintln!("no ACL, stderr: {}", outcome.stderr);
     outcome.assert_failure();
@@ -465,7 +487,7 @@ async fn a_wrong_password_fails_promptly_and_says_authentication() {
     let topic = new_topic("badpass").await;
     let dir = TempDir::new().unwrap();
     let mut args = strings(&["--timeout", "5s"]);
-    args.extend(sasl_args("reader", "not-the-password"));
+    args.extend(sasl_args("reader", &wrong_password("reader")));
 
     let (outcome, _) = capture(&dir, "badpass", &topic, &args);
     eprintln!("wrong password, stderr: {}", outcome.stderr);
@@ -495,16 +517,23 @@ async fn topic_acls_alone_are_enough_to_replay() {
     let input = write_capture_file(&dir, 4);
 
     let mut args = strings(&["replay", input.to_str().unwrap(), "--topic", &topic]);
-    args.extend(sasl_args("writer", "writer-secret"));
+    args.extend(sasl_args("writer", &password("writer")));
     let outcome = finish(kscribe(&args));
     eprintln!("replay stderr:\n{}", outcome.stderr);
     outcome.assert_success();
 
     assert_eq!(message_count(&topic), 4);
     // Read them back as admin to check the content.
-    let (check, file) = capture(&dir, "check", &topic, &sasl_args("admin", "admin-secret"));
+    let (check, file) = capture(
+        &dir,
+        "check",
+        &topic,
+        &sasl_args("admin", &password("admin")),
+    );
     check.assert_success();
-    assert_numbered(&read_capture(&file), 4);
+    let records = read_capture(&file);
+    assert_eq!(records.len(), 4, "capture stderr:\n{}", check.stderr);
+    assert_numbered(&records, 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -516,7 +545,7 @@ async fn replay_without_write_permission_fails_and_writes_nothing() {
     let input = write_capture_file(&dir, 3);
 
     let mut args = strings(&["replay", input.to_str().unwrap(), "--topic", &topic]);
-    args.extend(sasl_args("reader", "reader-secret"));
+    args.extend(sasl_args("reader", &password("reader")));
     let outcome = finish(kscribe(&args));
     eprintln!("replay without Write, stderr: {}", outcome.stderr);
     outcome.assert_failure();
