@@ -129,3 +129,9 @@ verbatim for failures.
   "Purged in queue"; the real cause is `fatal_error()`. A wrong password
   reports "cannot reach the cluster ... BrokerTransportFailure" after a warning
   that carries the authentication reason.
+- A unit test against an in-memory sink cannot show what the producer does
+  with records that are already queued. The replay ordering guarantee was
+  wrong while every test passed; it took an
+  end-to-end test with a record a compacted topic refuses to see it. When a
+  change touches delivery or ordering, add or run an e2e test that makes the
+  broker refuse something.

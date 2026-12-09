@@ -22,9 +22,18 @@ The target topic must exist. Topic auto-creation is disabled on the producer,
 and `--topic` is mandatory: the topic named in the capture is never used as an
 implicit destination.
 
-Reading stops at the first failed delivery. Records that are queued but not
-yet delivered are purged, so that a failed record is not followed by later
-ones on the same partition, and the exit status is non-zero.
+Reading stops at the first failed delivery, and the exit status is non-zero.
+A record the broker refuses is not followed by later ones on the same
+partition. Two things make that hold. The producer runs with librdkafka's
+`enable.gapless.guarantee`, so a refused batch stops the producer; without it
+an idempotent producer recovers by sending the later batches again, which
+leaves a gap. And records queued but not yet delivered are dropped as soon as
+the first failure is known, not when the input ends.
+
+Amended 2026-12-09: the first version of this record relied on dropping queued
+records after the read loop noticed a failure. An end-to-end test showed later
+records reaching the topic after a refused one, so the gapless guarantee and
+the immediate drop were added.
 
 ## Consequences
 
@@ -35,6 +44,16 @@ ones on the same partition, and the exit status is non-zero.
   arriving. It is reported as failed, so replaying the same file again can
   duplicate it. The report gives counts, not positions; a resumable failure
   report is future work.
+- A record that fails by timing out (`message.timeout.ms`) is outside
+  librdkafka's gapless guarantee. Records queued behind it may already have
+  been sent when the timeout is noticed. Replay looks for failures before each
+  record and every 100 ms while it waits to send the next one, which narrows
+  that window without closing it. Closing it would take a transactional
+  producer.
+- `enable.gapless.guarantee` is marked experimental in librdkafka. An
+  end-to-end test replays a record that a compacted topic refuses, so an
+  upgrade that changes the behaviour fails the suite. `-X
+  enable.gapless.guarantee=false` turns it off.
 - A recorded timestamp of 0 is replayed as the current time (librdkafka reads
   0 as unset).
 - Ordering across partitions follows the file. It is not reconstructed from

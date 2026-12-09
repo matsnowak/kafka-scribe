@@ -31,6 +31,9 @@ pub struct KafkaSink {
     partition_count: i32,
     in_flight: FuturesUnordered<DeliveryFuture>,
     report: DeliveryReport,
+    /// Set once undelivered records have been dropped, after which nothing
+    /// more is queued.
+    gave_up: bool,
 }
 
 impl KafkaSink {
@@ -43,6 +46,10 @@ impl KafkaSink {
         let producer: FutureProducer<QuietContext> = client
             .config(&[
                 ("enable.idempotence", "true"),
+                // Without this an idempotent producer recovers from a refused
+                // batch by sending the later ones again, which leaves a gap in
+                // the partition. With it the producer stops instead.
+                ("enable.gapless.guarantee", "true"),
                 ("allow.auto.create.topics", "false"),
                 // The Java client's default, so `--partition key` lands records
                 // where a JVM producer would.
@@ -88,6 +95,7 @@ impl KafkaSink {
             partition_count: i32::try_from(partition_count).unwrap_or(i32::MAX),
             in_flight: FuturesUnordered::new(),
             report: DeliveryReport::default(),
+            gave_up: false,
         })
     }
 
@@ -107,6 +115,19 @@ impl KafkaSink {
         };
         self.report.failed += 1;
         self.report.first_error.get_or_insert(error);
+        // Drop what is still queued as soon as the first failure is known:
+        // waiting for the caller to ask would let later records through.
+        self.give_up();
+    }
+
+    /// Fails every record still queued or in flight; their delivery futures
+    /// then resolve at once.
+    fn give_up(&mut self) {
+        if !self.gave_up {
+            self.gave_up = true;
+            self.producer
+                .purge(PurgeConfig::default().queue().inflight());
+        }
     }
 }
 
@@ -127,6 +148,11 @@ impl RecordSink for KafkaSink {
             if let Some(result) = self.in_flight.next().await {
                 self.tally(result);
             }
+        }
+        if self.gave_up {
+            // An earlier record failed, so this one must not follow it.
+            self.report.failed += 1;
+            return Ok(());
         }
 
         let mut headers = OwnedHeaders::new_with_capacity(record.headers.len());
@@ -176,10 +202,7 @@ impl RecordSink for KafkaSink {
     }
 
     fn abort(&mut self) {
-        // Fails every record still queued or in flight; their delivery
-        // futures then resolve at once and `finish` returns.
-        self.producer
-            .purge(PurgeConfig::default().queue().inflight());
+        self.give_up();
     }
 
     fn progress(&mut self) -> DeliveryReport {

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `kscribe replay`: a record the broker refuses is no longer followed by later
+  records on the same partition. The producer now runs with librdkafka's
+  gapless guarantee and drops queued records as soon as the first failure is
+  known. Before, a replay whose input was already queued delivered the records
+  after the refused one and left a gap. A paced replay (`--speed`, `--rate`)
+  now notices a failure while it waits instead of at the next record.
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a
