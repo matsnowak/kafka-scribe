@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::ConsumerContext;
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::{ClientConfig, ClientContext};
 
 /// How to reach the cluster.
@@ -61,6 +61,16 @@ impl ClientContext for QuietContext {
     fn error(&self, error: KafkaError, reason: &str) {
         // Reaching the end of a partition is how a bounded capture finishes.
         if matches!(error, KafkaError::PartitionEOF(_)) {
+            return;
+        }
+        // `capture` has to configure a consumer group it never uses. A
+        // principal without permission on that group is refused when the
+        // client looks up its coordinator, which changes nothing.
+        if matches!(
+            error.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::GroupAuthorizationFailed)
+        ) {
+            tracing::debug!(target: "librdkafka", "{reason}");
             return;
         }
         tracing::warn!(target: "librdkafka", "{reason}");

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `replay` into a topic the principal cannot write to now reports the cause
+  ("Cluster authorization failed") instead of "Purged in queue".
+- `capture` no longer prints a warning about a refused consumer group lookup
+  when the principal has topic permissions only; the capture was never affected.
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a

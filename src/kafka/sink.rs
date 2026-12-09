@@ -180,6 +180,14 @@ impl RecordSink for KafkaSink {
         while let Some(result) = self.in_flight.next().await {
             self.tally(result);
         }
+        // An idempotent producer that is refused (no permission to write, say)
+        // fails its queued records with "purged in queue", which says nothing
+        // about why. The cause is the producer's fatal error.
+        if self.report.failed > 0 {
+            if let Some((_code, reason)) = self.producer.client().fatal_error() {
+                self.report.first_error = Some(reason);
+            }
+        }
         Ok(self.report.clone())
     }
 }
