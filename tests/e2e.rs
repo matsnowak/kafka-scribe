@@ -150,9 +150,19 @@ fn message_count(name: &str) -> i64 {
 }
 
 fn group_names() -> Vec<String> {
-    let groups = meta_consumer()
-        .fetch_group_list(None, Duration::from_secs(10))
-        .unwrap();
+    // A broker that just started answers with "coordinator load in progress"
+    // until its group metadata is loaded.
+    let consumer = meta_consumer();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let groups = loop {
+        match consumer.fetch_group_list(None, Duration::from_secs(10)) {
+            Ok(groups) => break groups,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "listing groups: {error}");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
     groups
         .groups()
         .iter()

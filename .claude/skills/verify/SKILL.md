@@ -94,6 +94,10 @@ verbatim for failures.
   `NotLeaderForPartition` for a moment. The tool retries; test helpers that
   query offsets directly must retry too, or the suite flakes about one run in
   five.
+- The same goes for a broker that just started: listing consumer groups fails
+  with `CoordinatorLoadInProgress` for the first seconds. CI starts a fresh
+  broker for every run, so a helper that is fine locally can fail there. Any
+  test helper that talks to the broker directly retries until a deadline.
 - Green tests were not enough on the first run of this skill: an independent
   review found a panic on a non-UTF-8 header key, unflushed output after a
   source error and a wrong exit status, none of which the suite could see.
