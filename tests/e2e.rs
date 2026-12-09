@@ -1309,6 +1309,57 @@ async fn follow_streams_new_records_and_exits_cleanly_on_sigint() {
     assert!(stderr_text.contains("interrupted"), "{stderr_text}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn second_interrupt_ends_a_capture_stuck_on_a_full_pipe() {
+    let topic = new_topic("stuck", 1).await;
+    let messages: Vec<Msg> = (0..4_000)
+        .map(|i| Msg::text(0, BASE_TS + i, &format!("k{i}"), &"x".repeat(300)))
+        .collect();
+    produce(&topic, &messages).await;
+
+    let mut command = broker_command(&["capture", &topic]);
+    // Nobody reads standard output, so the capture blocks on a full pipe.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let pid = child.id().to_string();
+    let _stdout = child.stdout.take().unwrap();
+    let stderr = lines_of(child.stderr.take().unwrap());
+    let send_int = || {
+        Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    };
+
+    thread::sleep(Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none(), "exited before SIGINT");
+    send_int();
+    thread::sleep(Duration::from_secs(1));
+    if child.try_wait().unwrap().is_some() {
+        panic!("the first SIGINT already ended the process; it was not stuck");
+    }
+    send_int();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("a second SIGINT did not end the process");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130));
+    let text: Vec<String> = stderr.iter().collect();
+    assert!(
+        text.iter().any(|line| line.contains("interrupted again")),
+        "{text:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 18. Unreachable cluster
 // ---------------------------------------------------------------------------
