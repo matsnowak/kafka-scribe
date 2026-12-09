@@ -1,0 +1,14 @@
+{"topic":"orders","partition":0,"offset":0,"timestamp":1796824800000,"key":"customer-7","value":"paid","headers":[]}
+{"topic":"orders","partition":0,"offset":1,"timestamp":1796824800250,"key":"customer-8","value":"{\"order\":42,\"status\":\"paid\"}","headers":[{"key":"trace-id","value":"4bf92f35"}]}
+{"topic":"orders","partition":0,"offset":2,"timestamp":1796824801000,"key":"3q2+7w==","key_encoding":"base64","value":"binary key","headers":[]}
+{"topic":"orders","partition":1,"offset":10,"timestamp":1796824801500,"key":"customer-7","value":"//4AAQ==","value_encoding":"base64","headers":[]}
+{"topic":"orders","partition":1,"offset":11,"timestamp":1796824802000,"key":null,"value":"no key","headers":[]}
+{"topic":"orders","partition":1,"offset":12,"timestamp":1796824802500,"key":"customer-8","value":null,"headers":[]}
+{"topic":"orders","partition":1,"offset":15,"timestamp":1796824803000,"key":"","value":"","headers":[]}
+{"topic":"orders","partition":2,"offset":0,"timestamp":1796824803500,"key":"customer-9","value":"x","headers":[{"key":"tag","value":"a"},{"key":"empty","value":null},{"key":"blob","value":"gIGC","value_encoding":"base64"},{"key":"tag","value":"b"}]}
+{"topic":"orders","partition":2,"offset":1,"timestamp":1796824804000,"key":"customer-9","value":"line one\nline two\ttabbed \"quoted\" back\\slash \u0001 control","headers":[]}
+{"topic":"orders","partition":2,"offset":2,"timestamp":1796824804500,"key":"zażółć","value":"Zażółć gęślą jaźń 🚀","headers":[{"key":"lang","value":"pl"}]}
+{"topic":"orders","partition":2,"offset":3,"timestamp":null,"key":"customer-7","value":"no timestamp","headers":[]}
+{"topic":"audit","partition":0,"offset":100,"timestamp":1796824805000,"key":"user-1","value":"login","headers":[{"key":"ip","value":"10.0.0.1"}]}
+{"topic":"audit","partition":0,"offset":101,"timestamp":1796824805500,"key":"user-1","value":"logout","headers":[]}
+{"topic":"audit","partition":1,"offset":0,"timestamp":1796824806000,"key":"user-2","value":"login","headers":[]}

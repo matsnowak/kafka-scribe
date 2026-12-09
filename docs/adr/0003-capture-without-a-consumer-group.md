@@ -32,6 +32,12 @@ messages, as with transaction markers or compacted records.
   looks up the group's coordinator. A principal without permission on the
   group gets `GROUP_AUTHORIZATION_FAILED` from that lookup, which kscribe
   ignores because reading assigned partitions does not involve the group.
+- The properties this decision rests on (`enable.auto.commit`,
+  `enable.auto.offset.store`, `allow.auto.create.topics`) are set after the
+  user's own, so `-X` or a properties file shared with an ordinary consumer
+  cannot switch them back on. A capture that named a real group with
+  auto-commit enabled used to commit that group's offsets; an end-to-end test
+  now reads the group's committed offset after such a capture.
   Verified against Kafka 3.9.1 and 4.1.0 with the StandardAuthorizer
   (`tests/e2e_secured.rs`): Describe and Read on the topic are the only
   permissions capture needs, a bounded capture and `--follow` both work, and

@@ -18,6 +18,7 @@ use rdkafka::message::{BorrowedMessage, Headers, Message};
 use rdkafka::metadata::Metadata;
 use rdkafka::{Offset, TopicPartitionList};
 
+use super::bounds::{Bounds, Verdict};
 use super::{catch_quietly, describe, ClientOptions, QuietContext};
 use crate::capture::RecordSource;
 use crate::position::Position;
@@ -62,7 +63,7 @@ pub struct KafkaSource {
     plan: Vec<PartitionPlan>,
     /// Partitions still being read, with the offset to stop before.
     /// Empty and unused when following.
-    remaining: BTreeMap<i32, i64>,
+    bounds: Bounds,
     follow: bool,
     topic: String,
 }
@@ -73,23 +74,31 @@ impl KafkaSource {
     /// Makes blocking calls to the cluster, each bounded by
     /// [`ClientOptions::timeout`].
     pub fn connect(client: &ClientOptions, options: &SourceOptions) -> anyhow::Result<Self> {
-        let mut config = client.config(&[
-            // librdkafka refuses to assign partitions without a group id. The
-            // group is never joined and nothing is committed to it; it is a
-            // label only. Override it with `-X group.id=...` where ACLs
-            // restrict group names.
-            ("group.id", "kscribe"),
-            ("enable.auto.commit", "false"),
-            ("enable.auto.offset.store", "false"),
-            // If retention removes the offset we are about to read, fail
-            // rather than skip ahead without saying so.
-            ("auto.offset.reset", "error"),
-        ]);
-        // Set after the user's properties: a bounded capture relies on the
-        // end-of-partition event to finish.
-        config.set(
-            "enable.partition.eof",
-            if options.follow { "false" } else { "true" },
+        let config = client.config(
+            &[
+                // librdkafka refuses to assign partitions without a group id.
+                // The group is never joined and nothing is committed to it; it
+                // is a label only. Override it with `-X group.id=...` where
+                // ACLs restrict group names.
+                ("group.id", "kscribe"),
+                // If retention removes the offset we are about to read, fail
+                // rather than skip ahead without saying so.
+                ("auto.offset.reset", "error"),
+            ],
+            &[
+                // A capture never commits, whatever group the user names: a
+                // real group's offsets must survive being captured.
+                ("enable.auto.commit", "false"),
+                ("enable.auto.offset.store", "false"),
+                // Reading a misspelt topic must not create it.
+                ("allow.auto.create.topics", "false"),
+                // A bounded capture relies on the end-of-partition event to
+                // finish.
+                (
+                    "enable.partition.eof",
+                    if options.follow { "false" } else { "true" },
+                ),
+            ],
         );
         let context = QuietContext::default();
         let consumer: StreamConsumer<QuietContext> = config
@@ -165,7 +174,7 @@ impl KafkaSource {
         Ok(Self {
             consumer,
             plan,
-            remaining,
+            bounds: Bounds::new(remaining),
             follow: options.follow,
             topic: options.topic.clone(),
         })
@@ -176,11 +185,8 @@ impl KafkaSource {
         &self.plan
     }
 
-    /// Stops reading `partition`: it reached its stop offset or its end.
-    fn finish_partition(&mut self, partition: i32) {
-        if self.remaining.remove(&partition).is_none() {
-            return;
-        }
+    /// Pauses `partition` after it reached its stop offset or its end.
+    fn pause_partition(&self, partition: i32) {
         let mut done = TopicPartitionList::new();
         done.add_partition(&self.topic, partition);
         if let Err(error) = self.consumer.pause(&done) {
@@ -188,12 +194,54 @@ impl KafkaSource {
             tracing::debug!(partition, %error, "could not pause a finished partition");
         }
     }
+
+    /// Where the consumer is in `partition`: the next offset it would read.
+    /// `None` when the consumer cannot say.
+    fn position_of(&self, partition: i32) -> Option<i64> {
+        let positions = match self.consumer.position() {
+            Ok(positions) => positions,
+            Err(error) => {
+                tracing::debug!(partition, %error, "could not read the consumer position");
+                return None;
+            }
+        };
+        match positions
+            .find_partition(&self.topic, partition)
+            .map(|element| element.offset())
+        {
+            Some(Offset::Offset(offset)) => Some(offset),
+            // Nothing consumed from this partition yet: it is at its start.
+            _ => self
+                .plan
+                .iter()
+                .find(|p| p.partition == partition)
+                .map(|p| p.start),
+        }
+    }
+
+    /// Handles the end of a partition in a bounded capture.
+    fn on_partition_end(&mut self, partition: i32) {
+        // Without a position the check is skipped, as if the stop was reached.
+        let position = self.position_of(partition).unwrap_or(i64::MAX);
+        if let Some(shortfall) = self.bounds.on_end(partition, position) {
+            tracing::warn!(
+                "partition {} of `{}` ended at offset {}, before the planned stop {}: \
+                 {} offsets were not read",
+                shortfall.partition,
+                self.topic,
+                shortfall.reached,
+                shortfall.planned,
+                shortfall.missing(),
+            );
+        }
+        self.pause_partition(partition);
+    }
 }
 
 impl RecordSource for KafkaSource {
     async fn next(&mut self) -> anyhow::Result<Option<Record>> {
         loop {
-            if !self.follow && self.remaining.is_empty() {
+            if !self.follow && self.bounds.is_done() {
                 return Ok(None);
             }
             // Convert to an owned record at once, so the borrow of the
@@ -211,24 +259,25 @@ impl RecordSource for KafkaSource {
                         record.partition.unwrap_or_default(),
                         record.offset.unwrap_or_default(),
                     );
-                    let Some(&stop) = self.remaining.get(&partition) else {
-                        continue; // fetched before the partition was paused
+                    // A drop without `finishes` is a record fetched before the
+                    // partition was paused.
+                    let (keep, finishes) = match self.bounds.on_record(partition, offset) {
+                        Verdict::Drop { finishes } => (false, finishes),
+                        Verdict::Keep { finishes } => (true, finishes),
                     };
-                    if offset >= stop {
-                        self.finish_partition(partition);
-                        continue;
+                    if finishes {
+                        self.pause_partition(partition);
                     }
-                    if offset + 1 >= stop {
-                        self.finish_partition(partition);
+                    if keep {
+                        return Ok(Some(record));
                     }
-                    return Ok(Some(record));
                 }
                 // The partition ended before its stop offset: the tail of the
                 // range holds no readable messages (compaction, transaction
                 // markers), so there is nothing more to wait for.
                 Err(KafkaError::PartitionEOF(partition)) => {
                     if !self.follow {
-                        self.finish_partition(partition);
+                        self.on_partition_end(partition);
                     }
                 }
                 // librdkafka looks up a coordinator for the group id it makes

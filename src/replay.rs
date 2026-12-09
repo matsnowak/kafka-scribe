@@ -178,8 +178,9 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// an error naming the line; records before it have already been sent and are
 /// flushed. Reading stops at the first failed delivery, and the sink is told
 /// to drop what it has not delivered yet, so that a failure is not followed by
-/// later records. A failure is looked for before each record is sent and
-/// while a paced replay waits for the next one to be due.
+/// later records. A failure is looked for before each record is sent, while
+/// a paced replay waits for the next one to be due, and while the input has
+/// no line to give.
 pub async fn replay<R, S>(
     input: R,
     sink: &mut S,
@@ -202,10 +203,19 @@ where
             if options.count.is_some_and(|limit| sent >= limit) {
                 return Ok(ReplayEnd::CountReached);
             }
-            let line = tokio::select! {
-                biased;
-                () = &mut shutdown => return Ok(ReplayEnd::Interrupted),
-                line = lines.next_line() => line.context("reading input")?,
+            // The next line may be a long time coming when the input is a
+            // pipe. A delivery that fails meanwhile must not wait for it.
+            let line = loop {
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return Ok(ReplayEnd::Interrupted),
+                    line = lines.next_line() => break line.context("reading input")?,
+                    () = tokio::time::sleep(FAILURE_CHECK_INTERVAL) => {
+                        if sink.progress().failed > 0 {
+                            return Ok(ReplayEnd::DeliveryFailed);
+                        }
+                    }
+                }
             };
             let Some(line) = line else {
                 return Ok(ReplayEnd::InputExhausted);
@@ -607,6 +617,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failure_while_the_input_is_idle_stops_the_replay() {
+        use tokio::io::AsyncWriteExt;
+
+        // A pipe that delivers one record and then stays open and silent.
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let first = format!("{}\n", line(0, 0, 0));
+        writer.write_all(first.as_bytes()).await.unwrap();
+        let mut sink = MemorySink {
+            fail_after: Some(Duration::from_secs(1)),
+            ..MemorySink::default()
+        };
+
+        let summary = replay(
+            tokio::io::BufReader::new(reader),
+            &mut sink,
+            &ReplayOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::DeliveryFailed);
+        assert_eq!(summary.sent, 1);
+        assert!(sink.aborted);
+        assert!(
+            summary.elapsed < Duration::from_secs(2),
+            "the failure must be noticed without another line: {:?}",
+            summary.elapsed
+        );
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn speed_keeps_the_original_spacing_scaled() {
         let mut sink = MemorySink::default();
         let options = ReplayOptions {
@@ -712,6 +755,85 @@ mod tests {
                 ..DeliveryReport::default()
             })
         }
+    }
+
+    /// Fails the second record it is handed.
+    #[derive(Default)]
+    struct RefusingSink {
+        sent: u64,
+    }
+
+    impl RecordSink for RefusingSink {
+        async fn send(&mut self, _record: OutgoingRecord) -> anyhow::Result<()> {
+            self.sent += 1;
+            if self.sent == 2 {
+                anyhow::bail!("queue is full");
+            }
+            Ok(())
+        }
+
+        fn progress(&mut self) -> DeliveryReport {
+            DeliveryReport {
+                delivered: 1,
+                ..DeliveryReport::default()
+            }
+        }
+
+        fn abort(&mut self) {}
+
+        async fn finish(&mut self) -> anyhow::Result<DeliveryReport> {
+            Ok(self.progress())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_that_fails_names_the_line_and_what_was_delivered_before() {
+        let lines: Vec<_> = (0..3).map(|i| line(0, i, i)).collect();
+        let err = replay(
+            input(&lines),
+            &mut RefusingSink::default(),
+            &ReplayOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("sending the record on line 2"),
+            "{message}"
+        );
+        assert!(message.contains("queue is full"), "{message}");
+        assert!(
+            message.contains("replay stopped after 1 delivered and 0 failed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_replay_waits_the_grace_period_for_a_sink_that_never_settles() {
+        let mut sink = StuckSink::default();
+        let options = ReplayOptions {
+            pace: Pace::Rate(1.0),
+            ..ReplayOptions::default()
+        };
+        let lines: Vec<_> = (0..10).map(|i| line(0, i, 0)).collect();
+        // Interrupt while the replay waits for the third record, so the loop
+        // ends as interrupted and the grace period applies to finish().
+        let interrupt_at = Duration::from_millis(1_500);
+        let summary = replay(
+            input(&lines),
+            &mut sink,
+            &options,
+            tokio::time::sleep(interrupt_at),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::Interrupted);
+        assert!(sink.aborted);
+        assert_eq!(summary.sent, 2);
+        assert_eq!(summary.elapsed, interrupt_at + INTERRUPT_GRACE);
     }
 
     #[tokio::test(start_paused = true)]

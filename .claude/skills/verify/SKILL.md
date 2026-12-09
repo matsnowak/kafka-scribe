@@ -141,3 +141,9 @@ verbatim for failures.
   on a broker that refused auto-creation, and the architecture check matched
   only `rdkafka::`. For a test that guards a promise, break the promise once
   by hand (an `-X` override, a one-line edit) and see the test fail.
+- A test that something did not happen must look in the right place and wait.
+  "No topic was created" checked once, right after the command, passed while
+  the broker was still creating the topic; "no consumer group" listed groups,
+  which did not show a group that only holds committed offsets. Check the
+  effect itself (the committed offset, the topic a few seconds later), and
+  run the test once against code that breaks the promise.

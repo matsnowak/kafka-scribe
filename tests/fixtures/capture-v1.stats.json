@@ -1,0 +1,126 @@
+{
+  "messages": 14,
+  "time_range": {
+    "first": 1796824800000,
+    "last": 1796824806000,
+    "first_rfc3339": "2026-12-09T14:00:00.000Z",
+    "last_rfc3339": "2026-12-09T14:00:06.000Z"
+  },
+  "partitions": [
+    {
+      "topic": "audit",
+      "partition": 0,
+      "messages": 2,
+      "first_offset": 100,
+      "last_offset": 101,
+      "missing_offsets": 0,
+      "out_of_order": false,
+      "first_timestamp": 1796824805000,
+      "last_timestamp": 1796824805500
+    },
+    {
+      "topic": "audit",
+      "partition": 1,
+      "messages": 1,
+      "first_offset": 0,
+      "last_offset": 0,
+      "missing_offsets": 0,
+      "out_of_order": false,
+      "first_timestamp": 1796824806000,
+      "last_timestamp": 1796824806000
+    },
+    {
+      "topic": "orders",
+      "partition": 0,
+      "messages": 3,
+      "first_offset": 0,
+      "last_offset": 2,
+      "missing_offsets": 0,
+      "out_of_order": false,
+      "first_timestamp": 1796824800000,
+      "last_timestamp": 1796824801000
+    },
+    {
+      "topic": "orders",
+      "partition": 1,
+      "messages": 4,
+      "first_offset": 10,
+      "last_offset": 15,
+      "missing_offsets": 2,
+      "out_of_order": false,
+      "first_timestamp": 1796824801500,
+      "last_timestamp": 1796824803000
+    },
+    {
+      "topic": "orders",
+      "partition": 2,
+      "messages": 4,
+      "first_offset": 0,
+      "last_offset": 3,
+      "missing_offsets": 0,
+      "out_of_order": false,
+      "first_timestamp": 1796824803500,
+      "last_timestamp": 1796824804500
+    }
+  ],
+  "keys": {
+    "distinct": 8,
+    "null": 1,
+    "top": [
+      {
+        "key": "customer-7",
+        "count": 3
+      },
+      {
+        "key": "customer-8",
+        "count": 2
+      },
+      {
+        "key": "customer-9",
+        "count": 2
+      },
+      {
+        "key": "user-1",
+        "count": 2
+      },
+      {
+        "key": "",
+        "count": 1
+      }
+    ]
+  },
+  "values": {
+    "tombstones": 1,
+    "binary": 1,
+    "bytes_total": 166,
+    "bytes_min": 0,
+    "bytes_max": 54,
+    "bytes_mean": 12.76923076923077
+  },
+  "headers": [
+    {
+      "key": "blob",
+      "messages": 1
+    },
+    {
+      "key": "empty",
+      "messages": 1
+    },
+    {
+      "key": "ip",
+      "messages": 1
+    },
+    {
+      "key": "lang",
+      "messages": 1
+    },
+    {
+      "key": "tag",
+      "messages": 1
+    },
+    {
+      "key": "trace-id",
+      "messages": 1
+    }
+  ]
+}

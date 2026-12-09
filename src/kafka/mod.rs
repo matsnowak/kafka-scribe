@@ -3,6 +3,7 @@
 //! [`source::KafkaSource`] feeds the capture pipeline and [`sink::KafkaSink`]
 //! drains the replay pipeline. Both are built from [`ClientOptions`].
 
+pub mod bounds;
 pub mod sink;
 pub mod source;
 
@@ -32,8 +33,13 @@ pub struct ClientOptions {
 
 impl ClientOptions {
     /// Builds a client configuration: bootstrap servers, then `defaults`, then
-    /// the user's properties, so the user always has the last word.
-    fn config(&self, defaults: &[(&str, &str)]) -> ClientConfig {
+    /// the user's properties, then `pinned`.
+    ///
+    /// The user has the last word on defaults. Pinned properties are the ones
+    /// a promise of the tool rests on (never commit, never create a topic), so
+    /// a properties file shared with another client cannot switch them off. A
+    /// user value that is overruled is reported.
+    fn config(&self, defaults: &[(&str, &str)], pinned: &[(&str, &str)]) -> ClientConfig {
         let mut config = ClientConfig::new();
         config.set("bootstrap.servers", &self.brokers);
         config.set("client.id", "kscribe");
@@ -42,6 +48,13 @@ impl ClientOptions {
         }
         for (name, value) in &self.properties {
             config.set(name, value);
+        }
+        for (name, value) in pinned {
+            let theirs = self.properties.iter().rev().find(|(n, _)| n == name);
+            if let Some((_, theirs)) = theirs.filter(|(_, theirs)| theirs != value) {
+                tracing::warn!("ignoring `{name}={theirs}`: kscribe always uses `{name}={value}`");
+            }
+            config.set(*name, *value);
         }
         config
     }
@@ -97,7 +110,12 @@ impl ClientContext for QuietContext {
 
     fn error(&self, error: KafkaError, reason: &str) {
         // Reaching the end of a partition is how a bounded capture finishes.
-        if matches!(error, KafkaError::PartitionEOF(_)) {
+        // The notice arrives in two shapes; the second is what a partition
+        // whose tail is a transaction marker produces.
+        if matches!(error, KafkaError::PartitionEOF(_))
+            || error.rdkafka_error_code() == Some(RDKafkaErrorCode::PartitionEOF)
+        {
+            tracing::debug!(target: "librdkafka", "{reason}");
             return;
         }
         // `capture` has to configure a consumer group it never uses. A
@@ -289,9 +307,31 @@ mod tests {
             properties: vec![("enable.idempotence".into(), "false".into())],
             timeout: Duration::from_secs(1),
         };
-        let config = options.config(&[("enable.idempotence", "true"), ("acks", "all")]);
+        let config = options.config(&[("enable.idempotence", "true"), ("acks", "all")], &[]);
         assert_eq!(config.get("enable.idempotence"), Some("false"));
         assert_eq!(config.get("acks"), Some("all"));
         assert_eq!(config.get("bootstrap.servers"), Some("localhost:9092"));
+    }
+
+    #[test]
+    fn pinned_properties_win_over_the_users() {
+        let options = ClientOptions {
+            brokers: "localhost:9092".into(),
+            properties: vec![
+                ("enable.auto.commit".into(), "true".into()),
+                ("linger.ms".into(), "50".into()),
+            ],
+            timeout: Duration::from_secs(1),
+        };
+        let config = options.config(
+            &[("linger.ms", "5")],
+            &[
+                ("enable.auto.commit", "false"),
+                ("allow.auto.create.topics", "false"),
+            ],
+        );
+        assert_eq!(config.get("enable.auto.commit"), Some("false"));
+        assert_eq!(config.get("allow.auto.create.topics"), Some("false"));
+        assert_eq!(config.get("linger.ms"), Some("50"));
     }
 }

@@ -122,6 +122,31 @@ fn topic_exists(name: &str) -> bool {
         .any(|t| t.name() == name && t.error().is_none() && !t.partitions().is_empty())
 }
 
+/// Checks for a few seconds that the topic does not appear. A broker creates
+/// a topic a moment after the request that caused it, so looking once, right
+/// after the command, proves nothing.
+fn assert_stays_missing(name: &str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        assert!(!topic_exists(name), "{what} created the topic {name}");
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The offset `group` has committed for partition 0 of `topic`, if any.
+fn committed_offset(group: &str, topic: &str) -> Option<i64> {
+    let consumer: BaseConsumer = client_config().set("group.id", group).create().unwrap();
+    let mut partitions = rdkafka::TopicPartitionList::new();
+    partitions.add_partition(topic, 0);
+    let committed = consumer
+        .committed_offsets(partitions, Duration::from_secs(10))
+        .unwrap();
+    match committed.find_partition(topic, 0).unwrap().offset() {
+        rdkafka::Offset::Offset(offset) => Some(offset),
+        _ => None,
+    }
+}
+
 /// Messages in the topic, counted from the broker's watermarks.
 fn message_count(name: &str) -> i64 {
     let consumer = meta_consumer();
@@ -535,6 +560,39 @@ async fn capture_exits_on_its_own_and_commits_no_consumer_group() {
 
     let groups = group_names();
     assert!(!groups.iter().any(|g| g == "kscribe"), "groups: {groups:?}");
+    assert_eq!(committed_offset("kscribe", &topic), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn capture_commits_nothing_even_when_the_properties_ask_for_it() {
+    let topic = new_topic("no-commit", 1).await;
+    produce(&topic, &numbered(200, 1)).await;
+    let dir = TempDir::new().unwrap();
+    let group = topic_name("shared-group");
+
+    // What a properties file shared with an ordinary consumer may hold.
+    let records = capture(
+        &dir,
+        &topic,
+        &[
+            "-X",
+            &format!("group.id={group}"),
+            "-X",
+            "enable.auto.commit=true",
+            "-X",
+            "enable.auto.offset.store=true",
+            "-X",
+            "auto.commit.interval.ms=10",
+        ],
+    );
+    assert_eq!(records.len(), 200);
+
+    assert_eq!(
+        committed_offset(&group, &topic),
+        None,
+        "capture committed offsets to {group}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +767,73 @@ async fn capturing_an_empty_topic_succeeds_with_empty_output() {
     assert_eq!(to_stdout.stdout, "");
 }
 
+/// Sends `values` to partition 0 inside one transaction, then commits or
+/// aborts it. Either way the transaction ends with a marker that takes up an
+/// offset of its own.
+fn produce_in_transaction(topic: &str, values: &[&str], commit: bool) {
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+
+    let producer: BaseProducer = client_config()
+        .set("transactional.id", topic_name("txn"))
+        .create()
+        .unwrap();
+    let wait = Duration::from_secs(30);
+    producer.init_transactions(wait).unwrap();
+    producer.begin_transaction().unwrap();
+    for value in values {
+        producer
+            .send(
+                BaseRecord::<str, str>::to(topic)
+                    .partition(0)
+                    .key("k")
+                    .payload(value),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap();
+    }
+    // Delivery reports have to be served before the transaction can end.
+    producer.flush(wait).unwrap();
+    if commit {
+        producer.commit_transaction(wait).unwrap();
+    } else {
+        producer.abort_transaction(wait).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn transaction_markers_and_aborted_records_are_not_reported_as_missing() {
+    let dir = TempDir::new().unwrap();
+
+    // Ends with a commit marker; an aborted transaction sits in the middle.
+    let committed_last = new_topic("txn-commit", 1).await;
+    produce_in_transaction(&committed_last, &["a", "b", "c"], true);
+    produce_in_transaction(&committed_last, &["x", "y"], false);
+    produce_in_transaction(&committed_last, &["d"], true);
+    // Ends with aborted records and their marker.
+    let aborted_last = new_topic("txn-abort", 1).await;
+    produce_in_transaction(&aborted_last, &["a", "b"], true);
+    produce_in_transaction(&aborted_last, &["x", "y", "z"], false);
+
+    for (topic, expected) in [
+        (&committed_last, vec!["a", "b", "c", "d"]),
+        (&aborted_last, vec!["a", "b"]),
+    ] {
+        let file = dir.path().join(format!("{topic}.jsonl"));
+        let outcome = run(&["capture", topic, "-o", path_str(&file)]);
+        outcome.assert_success();
+        assert_eq!(values(&read_capture(&file)), expected);
+        // Every offset up to the end was read or skipped on purpose, so
+        // neither kscribe's warning about a partition that ended early nor
+        // the client library's own end-of-partition notice may appear.
+        assert!(
+            !outcome.stderr.contains("ended at offset") && !outcome.stderr.contains("WARN"),
+            "{}",
+            outcome.stderr
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7-8. Output handling
 // ---------------------------------------------------------------------------
@@ -838,7 +963,28 @@ async fn unknown_topic_is_an_error_for_capture_and_replay_and_is_not_created() {
         replayed.stderr
     );
 
-    assert!(!topic_exists(&missing), "replay created the topic");
+    assert_stays_missing(&missing, "capture or replay");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn no_topic_is_created_even_when_the_properties_allow_it() {
+    let dir = TempDir::new().unwrap();
+    let allow = ["-X", "allow.auto.create.topics=true"];
+
+    let missing = topic_name("missing-capture");
+    let out = dir.path().join("out.jsonl");
+    let mut args = vec!["capture", &missing, "-o", path_str(&out)];
+    args.extend_from_slice(&allow);
+    run(&args).assert_failure();
+    assert_stays_missing(&missing, "capture");
+
+    let missing = topic_name("missing-replay");
+    let input = write_file(&dir, "in.jsonl", &capture_lines(&numbered(1, 1), &missing));
+    let mut args = vec!["replay", path_str(&input), "--topic", &missing];
+    args.extend_from_slice(&allow);
+    run(&args).assert_failure();
+    assert_stays_missing(&missing, "replay");
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,6 +1242,40 @@ async fn dry_run_needs_no_brokers_and_sends_nothing() {
     assert_eq!(message_count(&target), 0);
 }
 
+/// Needs no broker. An interrupted replay must exit even though its input, a
+/// pipe that is still open, has nothing more to give.
+#[test]
+#[ignore = "needs Kafka: just e2e"]
+fn an_interrupted_replay_does_not_wait_for_its_idle_input() {
+    let mut child = command(&["replay", "-", "--topic", "anything", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Held open and never written to.
+    let input = child.stdin.take().unwrap();
+    thread::sleep(Duration::from_secs(1));
+
+    let interrupted = Instant::now();
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if interrupted.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("kscribe was still waiting for its input 10 s after the interrupt");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130));
+    drop(input);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Kafka: just e2e"]
 async fn rate_limits_replay_to_messages_per_second() {
@@ -1194,6 +1374,57 @@ async fn follow_streams_new_records_and_exits_cleanly_on_sigint() {
         stderr_text.push('\n');
     }
     assert!(stderr_text.contains("interrupted"), "{stderr_text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn second_interrupt_ends_a_capture_stuck_on_a_full_pipe() {
+    let topic = new_topic("stuck", 1).await;
+    let messages: Vec<Msg> = (0..4_000)
+        .map(|i| Msg::text(0, BASE_TS + i, &format!("k{i}"), &"x".repeat(300)))
+        .collect();
+    produce(&topic, &messages).await;
+
+    let mut command = broker_command(&["capture", &topic]);
+    // Nobody reads standard output, so the capture blocks on a full pipe.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let pid = child.id().to_string();
+    let _stdout = child.stdout.take().unwrap();
+    let stderr = lines_of(child.stderr.take().unwrap());
+    let send_int = || {
+        Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    };
+
+    thread::sleep(Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none(), "exited before SIGINT");
+    send_int();
+    thread::sleep(Duration::from_secs(1));
+    if child.try_wait().unwrap().is_some() {
+        panic!("the first SIGINT already ended the process; it was not stuck");
+    }
+    send_int();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("a second SIGINT did not end the process");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130));
+    let text: Vec<String> = stderr.iter().collect();
+    assert!(
+        text.iter().any(|line| line.contains("interrupted again")),
+        "{text:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

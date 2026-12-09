@@ -14,10 +14,14 @@
 //! ```
 
 use std::borrow::Cow;
+use std::fmt;
+use std::marker::PhantomData;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// A Kafka message together with the coordinates it was read from.
 ///
@@ -66,15 +70,23 @@ impl Header {
 pub enum DecodeError {
     /// The line is not a JSON object of the expected shape.
     #[error("invalid JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(serde_json::Error),
     /// A field marked as base64 does not hold valid base64.
-    #[error("field `{field}` is marked base64 but does not decode: {source}")]
+    #[error("field `{field}` is marked base64 but does not decode: {reason}")]
     Base64 {
         /// Name of the offending field.
         field: &'static str,
         /// The underlying base64 error.
-        source: base64::DecodeError,
+        reason: base64::DecodeError,
     },
+}
+
+// The messages above already carry the underlying error's text. Exposing it
+// as the error's source as well would print it twice in an error chain.
+impl From<serde_json::Error> for DecodeError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
 }
 
 impl Record {
@@ -110,7 +122,7 @@ impl Record {
 
     /// Decodes one line of a capture file.
     pub fn from_json_line(line: &str) -> Result<Self, DecodeError> {
-        let wire: WireRecord<'_> = serde_json::from_str(line)?;
+        let Object(wire): Object<WireRecord<'_>> = serde_json::from_str(line)?;
         let headers = wire
             .headers
             .into_iter()
@@ -158,7 +170,7 @@ struct WireRecord<'a> {
     value: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value_encoding: Option<Encoding>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "objects")]
     headers: Vec<WireHeader<'a>>,
 }
 
@@ -170,6 +182,45 @@ struct WireHeader<'a> {
     value: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value_encoding: Option<Encoding>,
+}
+
+/// Decodes `T` from a JSON object and from nothing else.
+///
+/// A derived struct decoder also accepts an array holding the fields in
+/// order. The format has no such form: `[]` is not a record with a null key
+/// and value, it is a mistake.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(PhantomData))
+            .map(Object)
+    }
+}
+
+/// Decodes a list whose items must each be a JSON object.
+fn objects<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let items = Vec::<Object<T>>::deserialize(deserializer)?;
+    Ok(items.into_iter().map(|Object(item)| item).collect())
 }
 
 fn encode_bytes(bytes: Option<&[u8]>) -> (Option<Cow<'_, str>>, Option<Encoding>) {
@@ -198,7 +249,7 @@ fn decode_bytes(
         Some(Encoding::Base64) => BASE64
             .decode(text.as_bytes())
             .map(Some)
-            .map_err(|source| DecodeError::Base64 { field, source }),
+            .map_err(|reason| DecodeError::Base64 { field, reason }),
     }
 }
 
@@ -337,8 +388,29 @@ mod tests {
 
     #[test]
     fn non_object_line_is_an_error() {
-        assert!(Record::from_json_line("[1,2,3]").is_err());
-        assert!(Record::from_json_line("not json").is_err());
+        for line in [
+            "[1,2,3]",
+            "not json",
+            // An array of the fields in order is not a record either, even
+            // when every item has the right type or the array is empty.
+            "[]",
+            r#"["orders",0,1,null,"k",null,"v"]"#,
+            "null",
+            "\"text\"",
+            "42",
+        ] {
+            let error = Record::from_json_line(line).err();
+            assert!(error.is_some(), "accepted {line}");
+        }
+        let message = Record::from_json_line("[]").unwrap_err().to_string();
+        assert!(message.contains("expected a JSON object"), "{message}");
+    }
+
+    #[test]
+    fn a_header_must_be_an_object_too() {
+        assert!(Record::from_json_line(r#"{"headers":[["trace","abc"]]}"#).is_err());
+        let record = Record::from_json_line(r#"{"headers":[{"key":"trace","value":"abc"}]}"#);
+        assert_eq!(record.unwrap().headers, vec![Header::text("trace", "abc")]);
     }
 
     fn bytes() -> impl Strategy<Value = Option<Vec<u8>>> {
