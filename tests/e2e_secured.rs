@@ -531,7 +531,9 @@ async fn topic_acls_alone_are_enough_to_replay() {
         &sasl_args("admin", &password("admin")),
     );
     check.assert_success();
-    assert_numbered(&read_capture(&file), 4);
+    let records = read_capture(&file);
+    assert_eq!(records.len(), 4, "capture stderr:\n{}", check.stderr);
+    assert_numbered(&records, 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
