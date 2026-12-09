@@ -9,10 +9,11 @@
 //! forever.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Headers, Message};
 use rdkafka::{Offset, TopicPartitionList};
 
@@ -92,11 +93,12 @@ impl KafkaSource {
 
         let mut watermarks = BTreeMap::new();
         for &partition in &partitions {
-            let (low, high) = consumer
-                .fetch_watermarks(topic, partition, client.timeout)
-                .map_err(|e| {
-                    describe(&e).context(format!("fetching offsets of {topic}[{partition}]"))
-                })?;
+            let (low, high) = retry_while_electing(client.timeout, || {
+                consumer.fetch_watermarks(topic, partition, client.timeout)
+            })
+            .map_err(|e| {
+                describe(&e).context(format!("fetching offsets of {topic}[{partition}]"))
+            })?;
             watermarks.insert(partition, (low, high));
         }
 
@@ -279,18 +281,17 @@ fn resolve_position(
             .add_partition_offset(topic, *partition, Offset::Offset(timestamp))
             .context("building the timestamp lookup")?;
     }
-    let found = consumer
-        .offsets_for_times(query, client.timeout)
-        .map_err(|e| describe(&e).context("looking up offsets by timestamp"))?;
+    let found = retry_while_electing(client.timeout, || {
+        let found = consumer.offsets_for_times(query.clone(), client.timeout)?;
+        for element in found.elements() {
+            element.error()?;
+        }
+        Ok(found)
+    })
+    .map_err(|e| describe(&e).context(format!("looking up offsets of `{topic}` by timestamp")))?;
 
     let mut offsets = BTreeMap::new();
     for element in found.elements() {
-        element.error().map_err(|e| {
-            describe(&e).context(format!(
-                "looking up the offset of {topic}[{}] by timestamp",
-                element.partition()
-            ))
-        })?;
         let Some(&(low, high)) = watermarks.get(&element.partition()) else {
             continue;
         };
@@ -305,6 +306,35 @@ fn resolve_position(
         offsets.entry(*partition).or_insert(*high);
     }
     Ok(offsets)
+}
+
+/// Runs a lookup again while it fails because a partition has no leader yet,
+/// for at most `patience`.
+///
+/// A topic that was just created, or a broker that just restarted, answers
+/// offset queries with a leader error for a moment. That is not worth failing
+/// a capture over.
+fn retry_while_electing<T>(
+    patience: Duration,
+    mut lookup: impl FnMut() -> KafkaResult<T>,
+) -> KafkaResult<T> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match lookup() {
+            Err(error)
+                if matches!(
+                    error.rdkafka_error_code(),
+                    Some(
+                        RDKafkaErrorCode::NotLeaderForPartition
+                            | RDKafkaErrorCode::LeaderNotAvailable
+                    )
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn to_record(message: &BorrowedMessage<'_>) -> Record {

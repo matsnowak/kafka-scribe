@@ -11,7 +11,31 @@ timestamp. You inspect and edit the file with `grep` and `jq`, and replay it to
 any topic on any cluster. What comes out is byte-for-byte what went in.
 
 ```console
-DEMO_BLOCK
+$ kscribe capture orders -o orders.jsonl
+captured 200 messages from 3 partitions of `orders` in 1ms -> orders.jsonl (31.7 KiB)
+
+$ head -n 2 orders.jsonl
+{"topic":"orders","partition":0,"offset":0,"timestamp":1796810746766,"key":"customer-1","value":"{\"order\":1,\"status\":\"paid\",\"total\":7}","headers":[]}
+{"topic":"orders","partition":0,"offset":1,"timestamp":1796810746784,"key":"customer-5","value":"{\"order\":5,\"status\":\"paid\",\"total\":35}","headers":[]}
+
+$ kscribe stats orders.jsonl
+messages    200
+time range  2026-12-09T10:05:46.766Z .. 2026-12-09T10:05:46.795Z (0s)
+keys        12 distinct, 0 null
+values      7.9 KiB total, 37 B min, 40 B mean, 43 B max; 0 tombstones, 0 binary
+
+topic   partition  messages  offsets  gaps
+orders  0          50        0..49    0
+orders  1          84        0..83    0
+orders  2          66        0..65    0
+
+top keys
+  customer-1  17
+  customer-2  17
+  customer-3  17
+
+$ jq -c 'select(.value | fromjson | .status == "failed")' orders.jsonl | kscribe replay - --topic orders-staging
+replayed 22 messages to `orders-staging` in 502ms
 ```
 
 ## Why
