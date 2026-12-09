@@ -29,10 +29,14 @@ messages, as with transaction markers or compacted records.
 - librdkafka will not assign partitions without a `group.id`, so one is
   configured (`kscribe`, overridable with `-X group.id=...`). It is a label:
   the group is never joined and never receives a commit. librdkafka still
-  looks up the group's coordinator, and a principal without permission on the
-  group gets an authorization error from that lookup, which kscribe ignores
-  because reading assigned partitions does not involve the group. That path
-  has not been exercised against a cluster with ACLs yet.
+  looks up the group's coordinator. A principal without permission on the
+  group gets `GROUP_AUTHORIZATION_FAILED` from that lookup, which kscribe
+  ignores because reading assigned partitions does not involve the group.
+  Verified against Kafka 3.9.1 and 4.1.0 with the StandardAuthorizer
+  (`tests/e2e_secured.rs`): Describe and Read on the topic are the only
+  permissions capture needs, a bounded capture and `--follow` both work, and
+  no group appears on the cluster. The refused lookup is logged at debug
+  level only.
 - If retention removes the next offset during a capture, the capture fails
   (`auto.offset.reset=error`) instead of skipping ahead silently.
 - The end of a partition is its last stable offset: capture reads committed

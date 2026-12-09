@@ -39,6 +39,7 @@ impl KafkaSink {
     /// The topic is never created implicitly: replaying into a misspelt topic
     /// is an error, not a new topic.
     pub fn connect(client: &ClientOptions, topic: &str) -> anyhow::Result<Self> {
+        let context = QuietContext::default();
         let producer: FutureProducer<QuietContext> = client
             .config(&[
                 ("enable.idempotence", "true"),
@@ -47,15 +48,22 @@ impl KafkaSink {
                 // where a JVM producer would.
                 ("partitioner", "murmur2_random"),
             ])
-            .create_with_context(QuietContext)
+            .create_with_context(context.clone())
             .map_err(|e| describe(&e).context("creating the Kafka producer"))?;
 
-        let metadata = producer
+        let metadata = match producer
             .client()
             .fetch_metadata(Some(topic), client.timeout)
-            .map_err(|e| {
-                describe(&e).context(format!("cannot reach the cluster at {}", client.brokers))
-            })?;
+        {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // Closing the client delivers its pending error notices, and
+                // those say why the cluster could not be reached.
+                drop(producer);
+                return Err(context.unreachable(&client.brokers, &error));
+            }
+        };
+        context.mark_connected();
         let found = metadata.topics().iter().find(|t| t.name() == topic);
         if let Some(error) = found.and_then(|t| t.error()) {
             let code = RDKafkaErrorCode::from(error);
@@ -154,9 +162,14 @@ impl RecordSink for KafkaSink {
                     tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
                 }
                 Err((error, _)) => {
-                    return Err(
-                        describe(&error).context(format!("producing to topic `{}`", self.topic))
-                    );
+                    // Once the producer has failed for good (refused by the
+                    // broker, say), every send is rejected with a bare
+                    // "fatal error". The reason is kept on the client.
+                    let cause = match self.producer.client().fatal_error() {
+                        Some((_code, reason)) => reason,
+                        None => error.to_string(),
+                    };
+                    bail!("producing to topic `{}`: {cause}", self.topic);
                 }
             }
         }
@@ -179,6 +192,14 @@ impl RecordSink for KafkaSink {
     async fn finish(&mut self) -> anyhow::Result<DeliveryReport> {
         while let Some(result) = self.in_flight.next().await {
             self.tally(result);
+        }
+        // An idempotent producer that is refused (no permission to write, say)
+        // fails its queued records with "purged in queue", which says nothing
+        // about why. The cause is the producer's fatal error.
+        if self.report.failed > 0 {
+            if let Some((_code, reason)) = self.producer.client().fatal_error() {
+                self.report.first_error = Some(reason);
+            }
         }
         Ok(self.report.clone())
     }

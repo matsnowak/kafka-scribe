@@ -15,6 +15,7 @@ use anyhow::{bail, Context};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Headers, Message};
+use rdkafka::metadata::Metadata;
 use rdkafka::{Offset, TopicPartitionList};
 
 use super::{catch_quietly, describe, ClientOptions, QuietContext};
@@ -90,12 +91,23 @@ impl KafkaSource {
             "enable.partition.eof",
             if options.follow { "false" } else { "true" },
         );
+        let context = QuietContext::default();
         let consumer: StreamConsumer<QuietContext> = config
-            .create_with_context(QuietContext)
+            .create_with_context(context.clone())
             .map_err(|e| describe(&e).context("creating the Kafka consumer"))?;
 
         let topic = options.topic.as_str();
-        let partitions = resolve_partitions(&consumer, client, options)?;
+        let metadata = match consumer.fetch_metadata(Some(topic), client.timeout) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // Closing the client delivers its pending error notices, and
+                // those say why the cluster could not be reached.
+                drop(consumer);
+                return Err(context.unreachable(&client.brokers, &error));
+            }
+        };
+        context.mark_connected();
+        let partitions = resolve_partitions(&metadata, client, options)?;
 
         let mut watermarks = BTreeMap::new();
         for &partition in &partitions {
@@ -239,16 +251,11 @@ impl RecordSource for KafkaSource {
 /// Lists the partitions to read, checking that the topic and every requested
 /// partition exist.
 fn resolve_partitions(
-    consumer: &StreamConsumer<QuietContext>,
+    metadata: &Metadata,
     client: &ClientOptions,
     options: &SourceOptions,
 ) -> anyhow::Result<Vec<i32>> {
     let topic = options.topic.as_str();
-    let metadata = consumer
-        .fetch_metadata(Some(topic), client.timeout)
-        .map_err(|e| {
-            describe(&e).context(format!("cannot reach the cluster at {}", client.brokers))
-        })?;
     let found = metadata.topics().iter().find(|t| t.name() == topic);
     if let Some(error) = found.and_then(|t| t.error()) {
         let code = RDKafkaErrorCode::from(error);

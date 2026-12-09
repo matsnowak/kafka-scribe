@@ -9,13 +9,14 @@ pub mod source;
 use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use anyhow::Context;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::ConsumerContext;
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::{ClientConfig, ClientContext};
 
 /// How to reach the cluster.
@@ -49,9 +50,45 @@ impl ClientOptions {
 /// Client callbacks that keep librdkafka from talking over kscribe.
 ///
 /// Conditions that end a command are reported once, by the command itself.
-/// librdkafka's own log lines are kept for `-vv`, and its asynchronous error
-/// notices (a broker going away mid-capture, say) are shown as warnings.
-pub(crate) struct QuietContext;
+/// librdkafka's own log lines are kept for `-vv`. Its asynchronous error
+/// notices are remembered while connecting, so that a failed connection can be
+/// explained by its cause (a refused connection, a rejected password), and
+/// shown as warnings afterwards (a broker going away mid-capture, say).
+#[derive(Clone, Default)]
+pub(crate) struct QuietContext {
+    state: Arc<ContextState>,
+}
+
+#[derive(Default)]
+struct ContextState {
+    /// Set once the cluster has answered a metadata request.
+    connected: AtomicBool,
+    /// The most recent error notice from librdkafka.
+    last_error: Mutex<Option<String>>,
+}
+
+impl QuietContext {
+    /// Call when the cluster has answered: later error notices are warnings.
+    fn mark_connected(&self) {
+        self.state.connected.store(true, Ordering::Relaxed);
+    }
+
+    /// Explains a failed first contact with the cluster. librdkafka reports
+    /// the request as a transport failure whatever the cause; the notice it
+    /// sent just before says what actually happened.
+    fn unreachable(&self, brokers: &str, error: &KafkaError) -> anyhow::Error {
+        let cause = self
+            .state
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|mut last| last.take());
+        match cause {
+            Some(cause) => anyhow::anyhow!("cannot reach the cluster at {brokers}: {cause}"),
+            None => describe(error).context(format!("cannot reach the cluster at {brokers}")),
+        }
+    }
+}
 
 impl ClientContext for QuietContext {
     fn log(&self, level: RDKafkaLogLevel, facility: &str, message: &str) {
@@ -63,7 +100,24 @@ impl ClientContext for QuietContext {
         if matches!(error, KafkaError::PartitionEOF(_)) {
             return;
         }
-        tracing::warn!(target: "librdkafka", "{reason}");
+        // `capture` has to configure a consumer group it never uses. A
+        // principal without permission on that group is refused when the
+        // client looks up its coordinator, which changes nothing.
+        if matches!(
+            error.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::GroupAuthorizationFailed)
+        ) {
+            tracing::debug!(target: "librdkafka", "{reason}");
+            return;
+        }
+        if self.state.connected.load(Ordering::Relaxed) {
+            tracing::warn!(target: "librdkafka", "{reason}");
+        } else {
+            tracing::debug!(target: "librdkafka", "{reason}");
+            if let Ok(mut last) = self.state.last_error.lock() {
+                *last = Some(reason.to_owned());
+            }
+        }
     }
 }
 
@@ -143,6 +197,30 @@ mod tests {
         let caught: Option<u8> = catch_quietly(|| panic!("expected in this test"));
         assert_eq!(caught, None);
         assert_eq!(catch_quietly(|| "still works"), Some("still works"));
+    }
+
+    #[test]
+    fn a_failed_first_contact_is_explained_by_the_last_notice() {
+        let transport = KafkaError::MetadataFetch(RDKafkaErrorCode::BrokerTransportFailure);
+        let context = QuietContext::default();
+
+        // Nothing known yet: fall back to the error itself.
+        let plain = format!("{:#}", context.unreachable("k:9092", &transport));
+        assert!(
+            plain.contains("cannot reach the cluster at k:9092"),
+            "{plain}"
+        );
+
+        context.error(
+            KafkaError::Global(RDKafkaErrorCode::Authentication),
+            "SASL authentication error: Invalid username or password",
+        );
+        let explained = format!("{:#}", context.unreachable("k:9092", &transport));
+        assert_eq!(
+            explained,
+            "cannot reach the cluster at k:9092: SASL authentication error: \
+             Invalid username or password"
+        );
     }
 
     #[test]

@@ -181,7 +181,11 @@ kscribe capture orders -b broker:9093 -F prod.properties -o orders.jsonl
 ```
 
 TLS and SASL PLAIN, SCRAM and OAUTHBEARER are built in. Kerberos (GSSAPI) is
-not.
+not. The test suite exercises SASL/PLAIN with ACLs end to end; the other
+mechanisms and TLS rely on librdkafka.
+
+ACLs: `capture` needs Describe and Read on the topic; `replay` needs Describe
+and Write on the target topic. Neither needs a group or cluster permission.
 
 ## Recipes
 
@@ -237,11 +241,14 @@ and replayed unchanged, which is what a faithful replay needs.
   producer would use its sticky partitioner.
 - **An unavailable partition** makes a bounded capture wait for it. Interrupt
   it (status 130) and capture the other partitions with `-p`.
-- **ACLs.** Capture needs Describe and Read on the topic. The client library
-  insists on a consumer group id even though no group is joined; it is
-  `kscribe` unless you set `-X group.id=...`. Authorization errors for that
-  group are ignored, but this path has not been tested against a cluster with
-  ACLs yet ([#22](https://github.com/matsnowak/kafka-scribe/issues/22)).
+- **ACLs.** Checked against Kafka 3.9.1 and 4.1.0 with the StandardAuthorizer
+  ([#22](https://github.com/matsnowak/kafka-scribe/issues/22)). Capture needs
+  Describe and Read on the topic and nothing else: no permission on any
+  consumer group or on the cluster. The client library still asks for a group
+  id (`kscribe`, or `-X group.id=...`) and the broker refuses that group's
+  coordinator lookup, which kscribe ignores; no group is created. Replay needs
+  Describe and Write on the target topic; it does not need `IdempotentWrite`
+  on the cluster.
 
 ## Related tools
 
