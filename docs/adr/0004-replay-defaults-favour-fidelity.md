@@ -22,13 +22,21 @@ The target topic must exist. Topic auto-creation is disabled on the producer,
 and `--topic` is mandatory: the topic named in the capture is never used as an
 implicit destination.
 
-Reading stops at the first failed delivery, and the exit status is non-zero.
+Reading stops at the first failed delivery. Records that are queued but not
+yet delivered are purged, so that a failed record is not followed by later
+ones on the same partition, and the exit status is non-zero.
 
 ## Consequences
 
 - Replaying into a topic with fewer partitions fails with a message that names
   `--partition key`, rather than rerouting silently.
 - Offsets are not preserved; a broker assigns them.
+- A record that timed out may have been written without the acknowledgement
+  arriving. It is reported as failed, so replaying the same file again can
+  duplicate it. The report gives counts, not positions; a resumable failure
+  report is future work.
+- A recorded timestamp of 0 is replayed as the current time (librdkafka reads
+  0 as unset).
 - Ordering across partitions follows the file. It is not reconstructed from
   timestamps. `--speed` paces by timestamp but does not reorder.
 - Replaying into the source topic is possible only by naming it.

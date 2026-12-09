@@ -14,13 +14,25 @@ pub enum Position {
     Timestamp(i64),
 }
 
+/// Bare numbers below this are refused as epoch milliseconds (1973-03-03).
+const EARLIEST_PLAUSIBLE_MILLIS: i64 = 100_000_000_000;
+
 /// An error parsing a [`Position`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error(
-    "`{0}` is not a position; expected `beginning`, `end`, an RFC 3339 time \
-     (2026-12-09T14:00:00Z), epoch milliseconds, or an age such as `15m`"
-)]
-pub struct PositionError(String);
+pub enum PositionError {
+    /// The text matches none of the accepted forms.
+    #[error(
+        "`{0}` is not a position; expected `beginning`, `end`, an RFC 3339 time \
+         (2026-12-09T14:00:00Z), epoch milliseconds, or an age such as `15m`"
+    )]
+    Unrecognized(String),
+    /// A bare number too small to be a recent time in milliseconds.
+    #[error(
+        "`{0}` is too small to be epoch milliseconds; for epoch seconds append `000`, \
+         for an age write a unit, as in `15m`"
+    )]
+    NotMilliseconds(String),
+}
 
 impl Position {
     /// Parses a position relative to `now`.
@@ -38,10 +50,15 @@ impl Position {
             _ => {}
         }
         if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-            return text
-                .parse::<i64>()
-                .map(Self::Timestamp)
-                .map_err(|_| PositionError(input.to_owned()));
+            return match text.parse::<i64>() {
+                // Anything this small as milliseconds is in early 1973 or
+                // before: almost certainly seconds, or a count of minutes.
+                Ok(millis) if millis < EARLIEST_PLAUSIBLE_MILLIS => {
+                    Err(PositionError::NotMilliseconds(input.to_owned()))
+                }
+                Ok(millis) => Ok(Self::Timestamp(millis)),
+                Err(_) => Err(PositionError::Unrecognized(input.to_owned())),
+            };
         }
         if let Some(millis) = parse_time(text) {
             return Ok(Self::Timestamp(millis));
@@ -50,7 +67,7 @@ impl Position {
             let time = now.checked_sub(age).unwrap_or(UNIX_EPOCH);
             return Ok(Self::Timestamp(epoch_millis(time)));
         }
-        Err(PositionError(input.to_owned()))
+        Err(PositionError::Unrecognized(input.to_owned()))
     }
 }
 
@@ -119,6 +136,13 @@ mod tests {
             Position::parse("1796824800000", now()),
             Ok(Position::Timestamp(1_796_824_800_000))
         );
+    }
+
+    #[test]
+    fn a_small_bare_number_is_refused_rather_than_read_as_1970() {
+        let err = Position::parse("1796824800", now()).unwrap_err(); // epoch seconds
+        assert!(err.to_string().contains("append `000`"), "{err}");
+        assert!(Position::parse("15", now()).is_err());
     }
 
     #[test]

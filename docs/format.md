@@ -52,6 +52,21 @@ jq -r '.value | fromjson | .status' orders.jsonl
 Avro, Protobuf and other binary payloads are captured as base64 and replayed
 unchanged. kscribe does not decode them.
 
+## Limits
+
+The format can hold anything a key, a value or a header value can contain.
+Three things it cannot hold come from Kafka's data model and the client
+library, not from the encoding:
+
+- **Header keys are text.** Kafka defines header keys as UTF-8 strings. A
+  header whose key is not valid UTF-8 is left out by `capture`, with a warning
+  naming the topic, partition and offset. A NUL byte inside a header key ends
+  the key there.
+- **Timestamp 0.** A record with `"timestamp": 0` is replayed with the current
+  time, because the client library treats 0 as "not set".
+- **Offsets are informational.** They record where a message was read from.
+  Replay does not and cannot reproduce them.
+
 ## Reading captures
 
 `kscribe replay` and `kscribe stats` accept more than `capture` writes, so that

@@ -17,7 +17,7 @@ use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Headers, Message};
 use rdkafka::{Offset, TopicPartitionList};
 
-use super::{describe, ClientOptions, QuietContext};
+use super::{catch_quietly, describe, ClientOptions, QuietContext};
 use crate::capture::RecordSource;
 use crate::position::Position;
 use crate::record::{Header, Record};
@@ -72,19 +72,25 @@ impl KafkaSource {
     /// Makes blocking calls to the cluster, each bounded by
     /// [`ClientOptions::timeout`].
     pub fn connect(client: &ClientOptions, options: &SourceOptions) -> anyhow::Result<Self> {
-        let consumer: StreamConsumer<QuietContext> = client
-            .config(&[
-                // Required by librdkafka for a consumer; never used, because we
-                // assign partitions ourselves and never commit.
-                ("group.id", "kscribe"),
-                ("enable.auto.commit", "false"),
-                ("enable.auto.offset.store", "false"),
-                (
-                    "enable.partition.eof",
-                    if options.follow { "false" } else { "true" },
-                ),
-                ("auto.offset.reset", "earliest"),
-            ])
+        let mut config = client.config(&[
+            // librdkafka refuses to assign partitions without a group id. The
+            // group is never joined and nothing is committed to it; it is a
+            // label only. Override it with `-X group.id=...` where ACLs
+            // restrict group names.
+            ("group.id", "kscribe"),
+            ("enable.auto.commit", "false"),
+            ("enable.auto.offset.store", "false"),
+            // If retention removes the offset we are about to read, fail
+            // rather than skip ahead without saying so.
+            ("auto.offset.reset", "error"),
+        ]);
+        // Set after the user's properties: a bounded capture relies on the
+        // end-of-partition event to finish.
+        config.set(
+            "enable.partition.eof",
+            if options.follow { "false" } else { "true" },
+        );
+        let consumer: StreamConsumer<QuietContext> = config
             .create_with_context(QuietContext)
             .map_err(|e| describe(&e).context("creating the Kafka consumer"))?;
 
@@ -213,6 +219,13 @@ impl RecordSource for KafkaSource {
                         self.finish_partition(partition);
                     }
                 }
+                // librdkafka looks up a coordinator for the group id it makes
+                // us configure. Reading assigned partitions does not involve
+                // the group, so a principal without group permissions can
+                // still capture.
+                Err(KafkaError::MessageConsumption(RDKafkaErrorCode::GroupAuthorizationFailed)) => {
+                    tracing::debug!("no permission on the consumer group; not needed, continuing");
+                }
                 Err(error) => {
                     return Err(
                         describe(&error).context(format!("reading from topic `{}`", self.topic))
@@ -236,12 +249,17 @@ fn resolve_partitions(
         .map_err(|e| {
             describe(&e).context(format!("cannot reach the cluster at {}", client.brokers))
         })?;
-    let existing: BTreeSet<i32> = metadata
-        .topics()
-        .iter()
-        .filter(|t| t.name() == topic && t.error().is_none())
-        .flat_map(|t| t.partitions().iter().map(|p| p.id()))
-        .collect();
+    let found = metadata.topics().iter().find(|t| t.name() == topic);
+    if let Some(error) = found.and_then(|t| t.error()) {
+        let code = RDKafkaErrorCode::from(error);
+        if code != RDKafkaErrorCode::UnknownTopicOrPartition {
+            bail!("cannot read topic `{topic}` on {}: {code}", client.brokers);
+        }
+    }
+    let existing: BTreeSet<i32> = found
+        .filter(|t| t.error().is_none())
+        .map(|t| t.partitions().iter().map(|p| p.id()).collect())
+        .unwrap_or_default();
     if existing.is_empty() {
         bail!("topic `{topic}` does not exist on {}", client.brokers);
     }
@@ -338,18 +356,6 @@ fn retry_while_electing<T>(
 }
 
 fn to_record(message: &BorrowedMessage<'_>) -> Record {
-    let headers = message
-        .headers()
-        .map(|headers| {
-            headers
-                .iter()
-                .map(|h| Header {
-                    key: h.key.to_owned(),
-                    value: h.value.map(<[u8]>::to_vec),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Record {
         topic: Some(message.topic().to_owned()),
         partition: Some(message.partition()),
@@ -357,6 +363,39 @@ fn to_record(message: &BorrowedMessage<'_>) -> Record {
         timestamp: message.timestamp().to_millis(),
         key: message.key().map(<[u8]>::to_vec),
         value: message.payload().map(<[u8]>::to_vec),
-        headers,
+        headers: read_headers(message),
     }
+}
+
+/// Copies the headers of a message.
+///
+/// Kafka defines header keys as UTF-8 strings and its own clients enforce
+/// that, but a broker stores whatever bytes it is sent. `rdkafka` panics on a
+/// key that is not UTF-8, so each header is read behind a guard: an unreadable
+/// one is left out with a warning instead of taking the capture down.
+fn read_headers(message: &BorrowedMessage<'_>) -> Vec<Header> {
+    let Some(headers) = message.headers() else {
+        return Vec::new();
+    };
+    let mut copied = Vec::with_capacity(headers.count());
+    let mut unreadable = 0usize;
+    for index in 0..headers.count() {
+        match catch_quietly(|| headers.try_get(index)) {
+            Some(Some(header)) => copied.push(Header {
+                key: header.key.to_owned(),
+                value: header.value.map(<[u8]>::to_vec),
+            }),
+            Some(None) => {}
+            None => unreadable += 1,
+        }
+    }
+    if unreadable > 0 {
+        tracing::warn!(
+            "{}[{}] offset {}: left out {unreadable} header(s) whose key is not valid UTF-8",
+            message.topic(),
+            message.partition(),
+            message.offset(),
+        );
+    }
+    copied
 }

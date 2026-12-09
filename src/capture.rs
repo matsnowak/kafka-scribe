@@ -68,7 +68,8 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// Copies records from `source` to `out` until the source ends, the count
 /// limit is hit, `shutdown` resolves, or the output is closed.
 ///
-/// Output is flushed before returning, whatever the reason for stopping.
+/// Output is flushed before returning, whatever the reason for stopping,
+/// including a source error.
 pub async fn capture<S, W>(
     source: &mut S,
     out: &mut W,
@@ -93,49 +94,58 @@ where
     let mut dirty = false;
     tokio::pin!(shutdown);
 
-    summary.end = loop {
-        if options.count.is_some_and(|limit| summary.written >= limit) {
-            break CaptureEnd::CountReached;
-        }
-        let record = tokio::select! {
-            biased;
-            () = &mut shutdown => break CaptureEnd::Interrupted,
-            next = source.next() => match next? {
-                Some(record) => record,
-                None => break CaptureEnd::SourceExhausted,
-            },
-            _ = flush_tick.tick(), if dirty => {
-                match out.flush().await {
-                    Ok(()) => dirty = false,
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-                        break CaptureEnd::OutputClosed;
+    let outcome: anyhow::Result<CaptureEnd> = async {
+        loop {
+            if options.count.is_some_and(|limit| summary.written >= limit) {
+                return Ok(CaptureEnd::CountReached);
+            }
+            let record = tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(CaptureEnd::Interrupted),
+                next = source.next() => match next? {
+                    Some(record) => record,
+                    None => return Ok(CaptureEnd::SourceExhausted),
+                },
+                _ = flush_tick.tick(), if dirty => {
+                    match out.flush().await {
+                        Ok(()) => dirty = false,
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                            return Ok(CaptureEnd::OutputClosed);
+                        }
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) => return Err(e.into()),
+                    continue;
                 }
+            };
+
+            summary.scanned += 1;
+            if !options.filter.matches(&record) {
                 continue;
             }
-        };
+            let mut line = record.to_json_line();
+            line.push('\n');
+            match out.write_all(line.as_bytes()).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    return Ok(CaptureEnd::OutputClosed);
+                }
+                Err(e) => return Err(e.into()),
+            }
+            dirty = true;
+            summary.written += 1;
+            summary.bytes += line.len() as u64;
+            if let Some(partition) = record.partition {
+                summary.partitions.insert(partition);
+            }
+        }
+    }
+    .await;
 
-        summary.scanned += 1;
-        if !options.filter.matches(&record) {
-            continue;
-        }
-        let mut line = record.to_json_line();
-        line.push('\n');
-        match out.write_all(line.as_bytes()).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break CaptureEnd::OutputClosed,
-            Err(e) => return Err(e.into()),
-        }
-        dirty = true;
-        summary.written += 1;
-        summary.bytes += line.len() as u64;
-        if let Some(partition) = record.partition {
-            summary.partitions.insert(partition);
-        }
-    };
-
-    match out.flush().await {
+    // Push out what was written even when the capture failed: the records
+    // read before a source error are still good.
+    let flushed = out.flush().await;
+    summary.end = outcome?;
+    match flushed {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => summary.end = CaptureEnd::OutputClosed,
         Err(e) => return Err(e.into()),
@@ -295,6 +305,34 @@ mod tests {
         .unwrap();
         assert_eq!(summary.end, CaptureEnd::OutputClosed);
         assert_eq!(summary.written, 0);
+    }
+
+    #[tokio::test]
+    async fn records_read_before_a_source_error_reach_the_output() {
+        struct FailsAfter(VecDeque<Record>);
+        impl RecordSource for FailsAfter {
+            async fn next(&mut self) -> anyhow::Result<Option<Record>> {
+                match self.0.pop_front() {
+                    Some(record) => Ok(Some(record)),
+                    None => anyhow::bail!("topic was deleted"),
+                }
+            }
+        }
+
+        // A buffered writer, as the command line uses: nothing reaches the
+        // inner buffer until a flush.
+        let mut out = tokio::io::BufWriter::new(Vec::new());
+        let err = capture(
+            &mut FailsAfter(records(3)),
+            &mut out,
+            &CaptureOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("topic was deleted"));
+        assert_eq!(decode(out.get_ref()).len(), 3);
     }
 
     #[tokio::test]

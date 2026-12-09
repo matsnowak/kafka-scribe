@@ -6,7 +6,10 @@
 pub mod sink;
 pub mod source;
 
+use std::cell::Cell;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -74,6 +77,31 @@ pub(crate) fn describe(error: &KafkaError) -> anyhow::Error {
     anyhow::anyhow!("{error}")
 }
 
+thread_local! {
+    /// Set while a panic on this thread is expected and handled.
+    static PANIC_IS_HANDLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`, turning a panic into `None` without the usual panic message.
+///
+/// Used only around calls into `rdkafka` that are known to panic on data a
+/// broker can legitimately hold. Panics anywhere else are reported as usual.
+pub(crate) fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let default = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !PANIC_IS_HANDLED.with(Cell::get) {
+                default(info);
+            }
+        }));
+    });
+    PANIC_IS_HANDLED.with(|flag| flag.set(true));
+    let result = panic::catch_unwind(AssertUnwindSafe(f));
+    PANIC_IS_HANDLED.with(|flag| flag.set(false));
+    result.ok()
+}
+
 /// Reads librdkafka properties from a file of `name=value` lines.
 ///
 /// Blank lines and lines starting with `#` are skipped. This is where
@@ -108,6 +136,14 @@ fn parse_properties(text: &str) -> anyhow::Result<Vec<(String, String)>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expected_panic_becomes_none_and_others_values_pass_through() {
+        assert_eq!(catch_quietly(|| 7), Some(7));
+        let caught: Option<u8> = catch_quietly(|| panic!("expected in this test"));
+        assert_eq!(caught, None);
+        assert_eq!(catch_quietly(|| "still works"), Some("still works"));
+    }
 
     #[test]
     fn properties_file_syntax() {

@@ -26,6 +26,18 @@ messages, as with transaction markers or compacted records.
 - A capture leaves no state on the cluster and cannot trigger a rebalance.
 - A capture of a live topic terminates, and two captures taken at the same
   moment contain the same offsets.
-- Only read access to the topic is required, with no group ACLs.
+- librdkafka will not assign partitions without a `group.id`, so one is
+  configured (`kscribe`, overridable with `-X group.id=...`). It is a label:
+  the group is never joined and never receives a commit. librdkafka still
+  looks up the group's coordinator, and a principal without permission on the
+  group gets an authorization error from that lookup, which kscribe ignores
+  because reading assigned partitions does not involve the group. That path
+  has not been exercised against a cluster with ACLs yet.
+- If retention removes the next offset during a capture, the capture fails
+  (`auto.offset.reset=error`) instead of skipping ahead silently.
+- The end of a partition is its last stable offset: capture reads committed
+  data, and an open transaction hides what follows it.
+- A partition without a leader makes a bounded capture wait. There is no
+  stall timeout; the user interrupts.
 - There is no resume: a second run starts from `--from` again. Offsets are in
   the file, so a follow-up capture can start where the last one stopped.

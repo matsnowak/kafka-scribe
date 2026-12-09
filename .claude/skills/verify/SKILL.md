@@ -62,7 +62,22 @@ Read the output. Check that summaries are on standard error, that nothing
 unexpected is printed by librdkafka, and that the wording still matches the
 README. If it does not, update the README in the same change.
 
-## 5. Report
+## 5. Hostile input (when `src/kafka/source.rs` or `src/record.rs` changed)
+
+The end-to-end suite produces with the Rust client, which cannot create some
+messages a broker will happily store. Check these by hand with `kcat`
+(`kafkacat` on older systems) when the reading path changed:
+
+```bash
+# A header key that is not UTF-8: capture must warn and continue, not panic.
+printf 'v\n' | timeout 30 kcat -P -b localhost:19092 -t <topic> -H "$(printf 'bad\377key=x')"
+timeout 30 kscribe capture <topic> -b localhost:19092 | tail -n 1
+```
+
+Expected: a warning naming the topic, partition and offset on standard error,
+the record on standard output without that header, exit status 0.
+
+## 6. Report
 
 State, in this order: which steps ran and their result, the e2e test count,
 which Kafka image was used, and anything skipped. Include the failing output
@@ -75,6 +90,18 @@ verbatim for failures.
   or a script, or the command hangs waiting on a program that never started.
 - Bound every broker command you run by hand with `timeout`: a consumer or
   producer pointed at a missing topic waits instead of failing.
+- A topic that was just created can answer offset queries with
+  `NotLeaderForPartition` for a moment. The tool retries; test helpers that
+  query offsets directly must retry too, or the suite flakes about one run in
+  five.
+- Green tests were not enough on the first run of this skill: an independent
+  review found a panic on a non-UTF-8 header key, unflushed output after a
+  source error and a wrong exit status, none of which the suite could see.
+  For changes to the reading or delivery paths, ask a fresh reviewer agent to
+  attack the diff (give it the code and the broker, not your conclusions)
+  before merging.
+- `assign()` in librdkafka needs a `group.id`; removing it fails every capture
+  with "Unknown group". Do not retry that simplification.
 - `cargo deny check` reads a live advisory database. A dependency can fail the
   check without any change in this repository; replace it or record an
   exemption with a reason in `deny.toml`, and say which you did.

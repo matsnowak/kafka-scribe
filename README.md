@@ -8,7 +8,8 @@ Record Kafka traffic to plain files. Replay it anywhere, exactly.
 `kscribe` captures messages from a topic into [JSON Lines](https://jsonlines.org):
 one message per line, with its key, value, headers, partition, offset and
 timestamp. You inspect and edit the file with `grep` and `jq`, and replay it to
-any topic on any cluster. What comes out is byte-for-byte what went in.
+any topic on any cluster. Keys, values and headers come out byte for byte as
+they went in.
 
 ```console
 $ kscribe capture orders -o orders.jsonl
@@ -48,9 +49,11 @@ is where scripts start to appear. kscribe is that script, written once:
 - **Lossless.** Binary payloads, null and empty values, duplicate headers and
   header order all survive the round trip. [Format specification](docs/format.md).
 - **Safe to point at production.** Capture never joins a consumer group and
-  never commits an offset. It needs read access to the topic and nothing else.
+  never commits an offset, so it leaves nothing behind on the cluster and
+  cannot disturb the topic's consumers.
 - **Bounded.** A capture reads up to the end of the topic as it was when the
-  command started, then exits. No idle timeouts, no Ctrl-C guesswork.
+  command started, then exits. It does not wait for an idle timeout to decide
+  it is done.
 - **Faithful replay.** Same partition, same timestamp, same order per
   partition, with an idempotent producer. Optionally at the original pace, or
   ten times faster.
@@ -111,8 +114,8 @@ kscribe capture orders --follow | jq -r '.value | fromjson | .status'
 
 | Option | Meaning |
 | ------ | ------- |
-| `-o, --output PATH` | File to write. Standard output when omitted. Created with mode `0600`; an existing file is kept unless `--force`. |
-| `--from POSITION` | Where to start: `beginning` (default), `end`, an RFC 3339 time, epoch milliseconds, or an age such as `15m` or `2h 30m`. |
+| `-o, --output PATH` | File to write. Standard output when omitted. The file gets mode `0600`; an existing file is kept unless `--force`. |
+| `--from POSITION` | Where to start: `beginning` (default), `end`, an RFC 3339 time, epoch milliseconds (13 digits; epoch seconds are refused), or an age such as `15m` or `2h 30m`. |
 | `--until POSITION` | Where to stop, same grammar. Default `end`: the end of the topic when the command starts. |
 | `-f, --follow` | Keep reading new messages until interrupted. Starts from `end` unless `--from` is given. |
 | `-n, --count N` | Stop after N messages. |
@@ -149,7 +152,20 @@ kscribe replay orders.jsonl --topic orders --dry-run
 | `--dry-run` | Parse and validate, send nothing. |
 
 Without `--speed` or `--rate`, replay runs as fast as the cluster accepts.
-Reading stops at the first failed delivery and the exit status is non-zero.
+
+If a delivery fails, replay stops reading, drops the records it has not
+delivered yet, and exits with status 1 and the delivered and failed counts.
+A record whose acknowledgement was lost may still have been written, so look
+at the target before running the same file again.
+
+### Exit status
+
+| Status | Meaning |
+| ------ | ------- |
+| 0 | Done. Also `capture --follow` ended by Ctrl-C, which is how it is meant to end. |
+| 1 | Failed: unreachable cluster, missing topic, unreadable capture, failed delivery. |
+| 2 | Invalid command line. |
+| 130 | Interrupted before finishing: a bounded capture or a replay stopped by Ctrl-C or SIGTERM. |
 
 ### Stats
 
@@ -218,6 +234,31 @@ zstd -dc orders.jsonl.zst | kscribe replay - --topic orders
 kscribe does not decode Avro or Protobuf. Such payloads are stored as base64
 and replayed unchanged, which is what a faithful replay needs.
 
+## Limits worth knowing
+
+- **Header keys must be UTF-8.** Kafka defines them as strings and its own
+  clients enforce that. A header whose key is not valid UTF-8 is left out of
+  the capture with a warning that names the message. A NUL byte inside a
+  header key cuts the key short. Header values have no such limit.
+- **A timestamp of exactly 0 cannot be replayed.** The client library reads 0
+  as "use the current time".
+- **Transactions.** Capture reads committed data only, and "the end of the
+  topic" is the last stable offset. While a transaction is open, records after
+  its first offset are not captured. `-X isolation.level=read_uncommitted`
+  reads past it.
+- **Old timestamps and retention.** Records replayed with timestamps older
+  than the target topic's `retention.ms` can be deleted by the broker shortly
+  after they arrive. Use `--timestamps now` for such topics.
+- **Null keys with `--partition key`** go to a random partition, where a Java
+  producer would use its sticky partitioner.
+- **An unavailable partition** makes a bounded capture wait for it. Interrupt
+  it (status 130) and capture the other partitions with `-p`.
+- **ACLs.** Capture needs Describe and Read on the topic. The client library
+  insists on a consumer group id even though no group is joined; it is
+  `kscribe` unless you set `-X group.id=...`. Authorization errors for that
+  group are ignored, but this path has not been tested against a cluster with
+  ACLs yet ([#22](https://github.com/matsnowak/kafka-scribe/issues/22)).
+
 ## Related tools
 
 - [kcat](https://github.com/edenhill/kcat) is the general-purpose Kafka CLI:
@@ -232,6 +273,8 @@ and replayed unchanged, which is what a faithful replay needs.
 
 kafka-scribe is at 0.1: the three commands above work and are covered by unit
 tests and an end-to-end suite that runs against Apache Kafka 3.9 and 4.1 in CI.
+The code has had one independent review; its findings are fixed or listed
+under [Limits](#limits-worth-knowing).
 The capture format is stable ([policy](docs/format.md#stability)); command-line
 flags may still change before 1.0. The roadmap lives in the
 [issue tracker](https://github.com/matsnowak/kafka-scribe/issues).

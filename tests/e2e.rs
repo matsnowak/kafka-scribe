@@ -766,6 +766,39 @@ async fn created_capture_file_is_readable_by_the_owner_only() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn forced_overwrite_also_restricts_a_file_that_was_world_readable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let topic = new_topic("mode-force", 1).await;
+    produce(&topic, &numbered(1, 1)).await;
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("out.jsonl");
+    std::fs::write(&file, "old contents\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    run(&["capture", &topic, "-o", path_str(&file), "--force"]).assert_success();
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn a_bare_number_that_looks_like_seconds_is_refused_as_a_position() {
+    let topic = new_topic("seconds", 1).await;
+    let refused = run(&["capture", &topic, "--from", "1700000000"]);
+    refused.assert_failure();
+    assert!(
+        refused
+            .stderr
+            .contains("too small to be epoch milliseconds"),
+        "{}",
+        refused.stderr
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 9. Unknown topics
 // ---------------------------------------------------------------------------

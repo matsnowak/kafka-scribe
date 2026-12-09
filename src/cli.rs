@@ -429,10 +429,16 @@ async fn run_capture(args: CaptureArgs, reporter: Reporter) -> anyhow::Result<Ex
     if !options.filter.is_empty() {
         line.push_str(&format!("; {} scanned", group_digits(summary.scanned)));
     }
-    if summary.end == CaptureEnd::Interrupted {
+    let interrupted = summary.end == CaptureEnd::Interrupted;
+    if interrupted {
         line.push_str(" (interrupted)");
     }
     reporter.note(line);
+    // Interrupting `--follow` is how it is meant to end. Interrupting a
+    // bounded capture leaves it incomplete, and scripts must be able to tell.
+    if interrupted && !args.follow {
+        return Ok(ExitCode::from(EXIT_INTERRUPTED));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -490,6 +496,13 @@ fn report_replay(
 ) -> anyhow::Result<ExitCode> {
     let elapsed = format_elapsed(summary.elapsed);
     if args.dry_run {
+        if summary.end == ReplayEnd::Interrupted {
+            reporter.note(format!(
+                "dry run interrupted after {}; nothing was sent",
+                plural(summary.sent, "message")
+            ));
+            return Ok(ExitCode::from(EXIT_INTERRUPTED));
+        }
         reporter.note(format!(
             "dry run: {} would be sent to `{}`; nothing was sent",
             plural(summary.sent, "message"),
@@ -587,6 +600,15 @@ async fn open_output(path: Option<&Path>, force: bool) -> anyhow::Result<(Output
             anyhow::Error::new(error).context(format!("creating {}", path.display()))
         }
     })?;
+    // `mode` applies only to a file being created; an overwritten file keeps
+    // its old permissions unless they are set again.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+            .with_context(|| format!("restricting access to {}", path.display()))?;
+    }
     Ok((
         Box::new(BufWriter::new(file)),
         Some(path.display().to_string()),

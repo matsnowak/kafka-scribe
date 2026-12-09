@@ -12,7 +12,7 @@ use futures::{FutureExt, StreamExt};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header as KafkaHeader, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
-use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer, PurgeConfig};
 
 use super::{describe, ClientOptions, QuietContext};
 use crate::replay::{DeliveryReport, OutgoingRecord, RecordSink};
@@ -46,7 +46,6 @@ impl KafkaSink {
                 // The Java client's default, so `--partition key` lands records
                 // where a JVM producer would.
                 ("partitioner", "murmur2_random"),
-                ("message.timeout.ms", "30000"),
             ])
             .create_with_context(QuietContext)
             .map_err(|e| describe(&e).context("creating the Kafka producer"))?;
@@ -57,10 +56,15 @@ impl KafkaSink {
             .map_err(|e| {
                 describe(&e).context(format!("cannot reach the cluster at {}", client.brokers))
             })?;
-        let partition_count = metadata
-            .topics()
-            .iter()
-            .find(|t| t.name() == topic && t.error().is_none())
+        let found = metadata.topics().iter().find(|t| t.name() == topic);
+        if let Some(error) = found.and_then(|t| t.error()) {
+            let code = RDKafkaErrorCode::from(error);
+            if code != RDKafkaErrorCode::UnknownTopicOrPartition {
+                bail!("cannot use topic `{topic}` on {}: {code}", client.brokers);
+            }
+        }
+        let partition_count = found
+            .filter(|t| t.error().is_none())
             .map(|t| t.partitions().len())
             .unwrap_or(0);
         if partition_count == 0 {
@@ -156,6 +160,13 @@ impl RecordSink for KafkaSink {
                 }
             }
         }
+    }
+
+    fn abort(&mut self) {
+        // Fails every record still queued or in flight; their delivery
+        // futures then resolve at once and `finish` returns.
+        self.producer
+            .purge(PurgeConfig::default().queue().inflight());
     }
 
     fn progress(&mut self) -> DeliveryReport {
