@@ -20,6 +20,8 @@ Windows is not supported at the moment.
 | `just kafka-up`  | Starts a single-node Kafka via `docker compose` (`localhost:19092`) |
 | `just kafka-down`| Stops and removes it                                            |
 | `just e2e`       | Runs the ignored end-to-end tests against that broker           |
+| `just kafka-secured-up` | Starts a second Kafka with SASL and ACLs (`localhost:19093`) |
+| `just e2e-secured` | Runs the end-to-end tests that need the secured broker        |
 
 CI enforces the same lint gate:
 
@@ -49,7 +51,8 @@ headers`.
 - One topic per PR. Keep unrelated cleanups out.
 - Add or update tests for the behaviour you change.
 - Add an entry under `## [Unreleased]` in `CHANGELOG.md` for user-visible changes.
-- Make sure `just check` passes. Run `just e2e` if you touched capture or replay.
+- Make sure `just check` passes. Run `just e2e` if you touched capture or
+  replay, and `just e2e-secured` as well if you touched `src/kafka/`.
 
 ## Capture format
 

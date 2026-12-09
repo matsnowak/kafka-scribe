@@ -18,6 +18,7 @@ Read before changing behaviour: `docs/format.md` (the format contract) and
 just check        # fmt --check, clippy -D warnings, unit tests; no broker needed
 just kafka-up     # single-node Kafka on localhost:19092 (docker compose)
 just e2e          # end-to-end tests against that broker
+just kafka-secured-up && just e2e-secured   # SASL + ACL broker on localhost:19093
 just deny         # cargo-deny: advisories, licenses, sources
 just demo         # fills a topic, captures, summarizes, replays
 ```
@@ -39,6 +40,9 @@ toolchain, perl, make) and takes a few minutes.
 - `src/position.rs`, `src/filter.rs`: `--from`/`--until` grammar, capture filters.
 - `src/cli.rs`, `src/main.rs`: argument parsing, I/O, exit codes (binary only).
 - `tests/e2e.rs`: `#[ignore]`d tests that drive the binary against real Kafka.
+- `tests/e2e_secured.rs`: the same against a broker with SASL/PLAIN and ACLs
+  (`docker-compose.secured.yml`); run it when `src/kafka/` changes.
+- `tests/architecture.rs`: keeps `rdkafka` imports inside `src/kafka/`.
 
 ## Rules that are easy to break
 
