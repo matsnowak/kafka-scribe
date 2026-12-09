@@ -54,6 +54,27 @@ jobs:
       - if: always()
         run: docker compose down -v
 
+  e2e-secured:
+    name: End to end, secured (${{ matrix.kafka }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["apache/kafka:3.9.1", "apache/kafka:4.1.0"]
+    env:
+      KAFKA_IMAGE: ${{ matrix.kafka }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --tests --locked
+      - run: docker compose -f docker-compose.secured.yml up -d --wait
+      - run: cargo test --locked --test e2e_secured -- --ignored
+      - if: failure()
+        run: docker compose -f docker-compose.secured.yml logs --tail 200
+      - if: always()
+        run: docker compose -f docker-compose.secured.yml down -v
+
   macos:
     name: Build and unit tests (macOS)
     runs-on: macos-latest

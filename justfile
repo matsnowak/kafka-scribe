@@ -30,7 +30,7 @@ e2e:
     cargo test --test e2e -- --ignored
 
 # Everything CI runs
-ci: check deny kafka-up e2e
+ci: check deny kafka-up e2e kafka-secured-up e2e-secured
 
 # Produce sample orders, then capture, summarize and replay them
 demo:
@@ -39,3 +39,15 @@ demo:
 # Install kscribe from this checkout
 install:
     cargo install --path . --locked
+
+# Start the SASL and ACL broker on localhost:19093 (beside the plain one)
+kafka-secured-up:
+    docker compose -f docker-compose.secured.yml up -d --wait
+
+# Stop the secured broker and delete its data
+kafka-secured-down:
+    docker compose -f docker-compose.secured.yml down -v
+
+# Run the secured end-to-end tests against the broker from `kafka-secured-up`
+e2e-secured:
+    cargo test --test e2e_secured -- --ignored

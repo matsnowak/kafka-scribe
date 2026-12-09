@@ -50,6 +50,16 @@ KAFKA_IMAGE=apache/kafka:4.1.0 just kafka-up
 just e2e
 ```
 
+To check secured clusters (SASL and ACLs) after touching `src/kafka/` or the
+Secured clusters docs, run the second broker beside the first. It listens on
+`localhost:19093` and needs `docker` for `kafka-acls.sh`:
+
+```bash
+just kafka-secured-up
+just e2e-secured
+just kafka-secured-down
+```
+
 ## 4. Smoke test of the command line
 
 Only when `src/cli.rs` or user-visible output changed:
@@ -109,3 +119,13 @@ verbatim for failures.
 - `cargo deny check` reads a live advisory database. A dependency can fail the
   check without any change in this repository; replace it or record an
   exemption with a reason in `deny.toml`, and say which you did.
+- Secured broker facts (verified on Kafka 3.9.1 and 4.1.0): capture needs only
+  Describe and Read on the topic, replay only Describe and Write; neither needs
+  a group ACL or `IdempotentWrite`. The group coordinator lookup fails with
+  `GroupAuthorizationFailed` and must stay a debug-level message. rdkafka 0.39
+  cannot create ACLs, so tests run `kafka-acls.sh` in the container through the
+  unauthenticated in-container listener (principal `ANONYMOUS`, a super user in
+  the test broker). A refused idempotent producer fails its records with
+  "Purged in queue"; the real cause is `fatal_error()`. A wrong password
+  reports "cannot reach the cluster ... BrokerTransportFailure" after a warning
+  that carries the authentication reason.
