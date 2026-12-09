@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kscribe replay` notices a failed delivery while it waits for the next line
   of a piped input, instead of when that line arrives.
 - An undecodable line is reported once; the reason was printed twice.
+- `kscribe capture` no longer prints the client library's "reached end of
+  partition" warning when a topic ends with a transaction marker.
+- `kscribe capture`: a bounded capture now warns when a partition ends before
+  the offset it planned to stop at (a stale high watermark after a leader
+  change, a truncated log). The warning names the partition, the offset
+  reached, the planned stop and how many offsets were not read. Before, the
+  capture left those offsets out without a word. The exit status is unchanged.
 - `kscribe replay`: a record the broker refuses is no longer followed by later
   records on the same partition. The producer now runs with librdkafka's
   gapless guarantee and drops queued records as soon as the first failure is

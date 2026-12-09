@@ -3,6 +3,7 @@
 //! [`source::KafkaSource`] feeds the capture pipeline and [`sink::KafkaSink`]
 //! drains the replay pipeline. Both are built from [`ClientOptions`].
 
+pub mod bounds;
 pub mod sink;
 pub mod source;
 
@@ -109,7 +110,12 @@ impl ClientContext for QuietContext {
 
     fn error(&self, error: KafkaError, reason: &str) {
         // Reaching the end of a partition is how a bounded capture finishes.
-        if matches!(error, KafkaError::PartitionEOF(_)) {
+        // The notice arrives in two shapes; the second is what a partition
+        // whose tail is a transaction marker produces.
+        if matches!(error, KafkaError::PartitionEOF(_))
+            || error.rdkafka_error_code() == Some(RDKafkaErrorCode::PartitionEOF)
+        {
+            tracing::debug!(target: "librdkafka", "{reason}");
             return;
         }
         // `capture` has to configure a consumer group it never uses. A
