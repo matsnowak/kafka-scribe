@@ -1,51 +1,24 @@
-mod cli;
-mod core;
-mod formats;
-mod kafka;
-mod storage;
-mod utils;
+//! `kscribe`: record Kafka traffic to JSON Lines files and replay it.
 
-use anyhow::Result;
+mod cli;
+
+use std::process::ExitCode;
+
 use clap::Parser;
-use cli::{Cli, Commands};
-use tracing::debug;
-use tracing::field::debug;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    // Initialize logging
-    tracing_subscriber::registry()
-        .with(fmt::layer())
-        .with(EnvFilter::from_default_env())
-        .try_init()?;
-    tracing::debug!("Starting kafka-scribe debug");
+async fn main() -> ExitCode {
+    let cli = cli::Cli::parse();
 
-    // Parse command line arguments
-    let cli = Cli::parse();
-    println!("Parsed cli");
+    // Logs go to standard error: standard output may be carrying a capture.
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| cli.log_filter().into());
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .without_time()
+        .with_target(false)
+        .init();
 
-    // Execute the appropriate command
-    match cli.command {
-        Commands::Store(cmd) => {
-            tracing::info!("Executing store command");
-            cmd.execute().await?;
-        }
-        Commands::Replay(cmd) => {
-            tracing::info!("Executing replay command");
-            cmd.execute().await?;
-        }
-        Commands::Stats(cmd) => {
-            tracing::info!("Executing stats command");
-            cmd.execute().await?;
-        }
-        Commands::Completion(cmd) => {
-            tracing::info!("Executing completion command");
-            cmd.execute()?;
-        }
-    }
-
-    Ok(())
+    cli.run().await
 }

@@ -49,9 +49,16 @@ Thumbs.db
 *.swo
 *~
 
-# Claude Code agents (private config, not for public repo)
-.claude/
+# Claude Code: the shared skills and project settings are tracked,
+# everything else under .claude/ (local settings, worktrees) stays private
+.claude/*
+!.claude/skills/
+!.claude/settings.json
 
 # Temporary files
 *.tmp
 *.temp
+
+# Local captures
+/stores/
+/*.jsonl

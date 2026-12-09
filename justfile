@@ -1,0 +1,41 @@
+# Development tasks. Run `just` to list them.
+
+default:
+    @just --list
+
+# Format, lint and run the unit tests; needs no broker
+check:
+    cargo fmt --all --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test
+
+# Reformat the code
+fmt:
+    cargo fmt --all
+
+# Check dependencies for advisories, license and source policy
+deny:
+    cargo deny check
+
+# Start a single-node Kafka on localhost:19092
+kafka-up:
+    docker compose up -d --wait
+
+# Stop Kafka and delete its data
+kafka-down:
+    docker compose down -v
+
+# Run the end-to-end tests against the broker from `kafka-up`
+e2e:
+    cargo test --test e2e -- --ignored
+
+# Everything CI runs
+ci: check deny kafka-up e2e
+
+# Produce sample orders, then capture, summarize and replay them
+demo:
+    scripts/demo.sh
+
+# Install kscribe from this checkout
+install:
+    cargo install --path . --locked
