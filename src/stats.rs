@@ -402,7 +402,7 @@ impl Report {
                     gaps.push_str(" (out of order)");
                 }
                 rows.push([
-                    p.topic.clone().unwrap_or_else(|| "-".into()),
+                    p.topic.as_deref().map_or_else(|| "-".into(), printable),
                     p.partition.map_or_else(|| "-".into(), |n| n.to_string()),
                     group(p.messages),
                     offsets,
@@ -428,21 +428,21 @@ impl Report {
 
         if !self.keys.top.is_empty() {
             out.push_str("\ntop keys\n");
-            let rows: Vec<(&str, String)> = self
+            let rows: Vec<(String, String)> = self
                 .keys
                 .top
                 .iter()
-                .map(|k| (k.key.as_str(), group(k.count)))
+                .map(|k| (printable(&k.key), group(k.count)))
                 .collect();
             push_counts(&mut out, &rows);
         }
 
         if !self.headers.is_empty() {
             out.push_str("\nheaders\n");
-            let rows: Vec<(&str, String)> = self
+            let rows: Vec<(String, String)> = self
                 .headers
                 .iter()
-                .map(|h| (h.key.as_str(), group(h.messages)))
+                .map(|h| (printable(&h.key), group(h.messages)))
                 .collect();
             push_counts(&mut out, &rows);
         }
@@ -451,8 +451,24 @@ impl Report {
     }
 }
 
+/// Text from a capture, made safe to print: control characters are written
+/// as escapes (`\u{1b}`), so a key or header name cannot drive the terminal
+/// of whoever reads the summary. The JSON report needs no such step, because
+/// JSON escapes them itself.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Appends indented `name  count` rows with right-aligned counts.
-fn push_counts(out: &mut String, rows: &[(&str, String)]) {
+fn push_counts(out: &mut String, rows: &[(String, String)]) {
     let name_width = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
     let count_width = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
     for (name, count) in rows {
@@ -740,6 +756,25 @@ mod tests {
         );
         let r = collect(input.as_bytes(), 5).await.unwrap();
         assert_eq!(r.messages, 2);
+    }
+
+    #[test]
+    fn text_report_escapes_control_characters_from_the_capture() {
+        // A key, a header name and a topic that would retitle the terminal.
+        let hostile = "\u{1b}]0;owned\u{7}";
+        let mut record = rec(hostile, 0, 0);
+        record.key = Some(hostile.as_bytes().to_vec());
+        record.headers = vec![Header::text(hostile, "v")];
+        let r = report(&[record], 5);
+
+        let text = r.render_text();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert_eq!(text.matches("\\u{1b}]0;owned\\u{7}").count(), 3, "{text}");
+        // The JSON report keeps the exact text; JSON escapes it on its own.
+        assert_eq!(r.keys.top[0].key, hostile);
     }
 
     #[test]
