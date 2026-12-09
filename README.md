@@ -237,6 +237,10 @@ and replayed unchanged, which is what a faithful replay needs.
 - **Old timestamps and retention.** Records replayed with timestamps older
   than the target topic's `retention.ms` can be deleted by the broker shortly
   after they arrive. Use `--timestamps now` for such topics.
+- **A failed delivery stops the replay.** A record the broker refuses is not
+  followed by later ones on its partition. A record that times out can be:
+  records queued behind it may already be on their way when the timeout is
+  noticed.
 - **Null keys with `--partition key`** go to a random partition, where a Java
   producer would use its sticky partitioner.
 - **An unavailable partition** makes a bounded capture wait for it. Interrupt

@@ -178,7 +178,8 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// an error naming the line; records before it have already been sent and are
 /// flushed. Reading stops at the first failed delivery, and the sink is told
 /// to drop what it has not delivered yet, so that a failure is not followed by
-/// later records.
+/// later records. A failure is looked for before each record is sent and
+/// while a paced replay waits for the next one to be due.
 pub async fn replay<R, S>(
     input: R,
     sink: &mut S,
@@ -216,10 +217,16 @@ where
             let record = Record::from_json_line(&line)
                 .with_context(|| format!("line {line_number} is not a capture record"))?;
 
+            // A record is due only while every earlier one is still on its
+            // way or delivered: a paced replay may wait here for a long time.
             tokio::select! {
                 biased;
                 () = &mut shutdown => return Ok(ReplayEnd::Interrupted),
-                () = pacer.wait(record.timestamp, sent) => {}
+                failed = due_or_failed(&mut pacer, sink, record.timestamp, sent) => {
+                    if failed {
+                        return Ok(ReplayEnd::DeliveryFailed);
+                    }
+                }
             }
 
             // A sink may wait for room before accepting a record. Dropping
@@ -295,6 +302,31 @@ where
     })
 }
 
+/// How often a replay that is waiting to send looks for a failed delivery.
+const FAILURE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Waits until the `index`-th record is due. Returns `true` at once, or as
+/// soon as it is noticed during the wait, when a delivery has failed.
+async fn due_or_failed<S: RecordSink>(
+    pacer: &mut Pacer,
+    sink: &mut S,
+    timestamp: Option<i64>,
+    index: u64,
+) -> bool {
+    let due = pacer.wait(timestamp, index);
+    tokio::pin!(due);
+    loop {
+        if sink.progress().failed > 0 {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = &mut due => return false,
+            () = tokio::time::sleep(FAILURE_CHECK_INTERVAL) => {}
+        }
+    }
+}
+
 fn outgoing(record: Record, options: &ReplayOptions) -> OutgoingRecord {
     let mut headers = record.headers;
     headers.extend(options.add_headers.iter().cloned());
@@ -365,6 +397,8 @@ mod tests {
     struct MemorySink {
         sent: Vec<(Duration, OutgoingRecord)>,
         fail_at: Option<usize>,
+        /// A delivery fails this long after the first record was sent.
+        fail_after: Option<Duration>,
         finished: bool,
         aborted: bool,
         started: Option<Instant>,
@@ -378,7 +412,11 @@ mod tests {
         }
 
         fn progress(&mut self) -> DeliveryReport {
-            let failed = self.fail_at.is_some_and(|at| self.sent.len() > at);
+            let late = self
+                .fail_after
+                .zip(self.started)
+                .is_some_and(|(after, started)| started.elapsed() >= after);
+            let failed = late || self.fail_at.is_some_and(|at| self.sent.len() > at);
             DeliveryReport {
                 delivered: self.sent.len() as u64 - u64::from(failed),
                 failed: u64::from(failed),
@@ -539,6 +577,32 @@ mod tests {
         assert_eq!(
             summary.report.first_error.as_deref(),
             Some("unknown partition")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_while_waiting_for_the_next_record_stops_the_replay() {
+        // One record every ten seconds; the first delivery fails after one.
+        let mut sink = MemorySink {
+            fail_after: Some(Duration::from_secs(1)),
+            ..MemorySink::default()
+        };
+        let options = ReplayOptions {
+            pace: Pace::Rate(0.1),
+            ..ReplayOptions::default()
+        };
+        let lines: Vec<_> = (0..3).map(|i| line(0, i, i)).collect();
+        let summary = replay(input(&lines), &mut sink, &options, pending())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::DeliveryFailed);
+        assert_eq!(summary.sent, 1, "the second record must not be sent");
+        assert!(sink.aborted);
+        assert!(
+            summary.elapsed < Duration::from_secs(2),
+            "the failure must be noticed during the wait, not after it: {:?}",
+            summary.elapsed
         );
     }
 

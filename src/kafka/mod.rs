@@ -110,6 +110,15 @@ impl ClientContext for QuietContext {
             tracing::debug!(target: "librdkafka", "{reason}");
             return;
         }
+        // A producer that has failed for good ends the replay, and the error
+        // the replay reports carries this reason.
+        if matches!(
+            error.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::Fatal | RDKafkaErrorCode::GaplessGuarantee)
+        ) {
+            tracing::debug!(target: "librdkafka", "{reason}");
+            return;
+        }
         if self.state.connected.load(Ordering::Relaxed) {
             tracing::warn!(target: "librdkafka", "{reason}");
         } else {

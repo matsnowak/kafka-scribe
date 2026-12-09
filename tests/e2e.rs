@@ -1006,6 +1006,70 @@ async fn invalid_line_fails_naming_the_line_after_delivering_earlier_records() {
     assert_eq!(values(&records), ["v0"]);
 }
 
+/// Creates a single-partition compacted topic, which refuses records without
+/// a key.
+async fn new_compacted_topic(label: &str) -> String {
+    let name = topic_name(label);
+    let admin: AdminClient<DefaultClientContext> = client_config().create().unwrap();
+    let results =
+        admin
+            .create_topics(
+                &[NewTopic::new(&name, 1, TopicReplication::Fixed(1))
+                    .set("cleanup.policy", "compact")],
+                &AdminOptions::new(),
+            )
+            .await
+            .unwrap();
+    for result in results {
+        if let Err((topic, code)) = result {
+            panic!("creating topic {topic}: {code}");
+        }
+    }
+    wait_until_ready(&name, 1);
+    name
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn a_record_the_broker_rejects_is_not_followed_by_later_ones() {
+    let target = new_compacted_topic("rejected").await;
+    let dir = TempDir::new().unwrap();
+    // The third record has no key, which a compacted topic refuses.
+    let input = write_file(
+        &dir,
+        "in.jsonl",
+        concat!(
+            "{\"partition\":0,\"key\":\"a\",\"value\":\"v0\"}\n",
+            "{\"partition\":0,\"key\":\"b\",\"value\":\"v1\"}\n",
+            "{\"partition\":0,\"key\":null,\"value\":\"v2\"}\n",
+            "{\"partition\":0,\"key\":\"c\",\"value\":\"v3\"}\n",
+            "{\"partition\":0,\"key\":\"d\",\"value\":\"v4\"}\n",
+        ),
+    );
+
+    // One record per request, so the records after the refused one travel in
+    // requests of their own, which the producer could otherwise send again.
+    let outcome = run(&[
+        "replay",
+        path_str(&input),
+        "-t",
+        &target,
+        "-X",
+        "batch.num.messages=1",
+        "-X",
+        "linger.ms=0",
+    ]);
+    outcome.assert_failure();
+
+    let records = capture(&dir, &target, &[]);
+    assert_eq!(
+        values(&records),
+        ["v0", "v1"],
+        "nothing after the refused record may reach the topic; stderr: {}",
+        outcome.stderr
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Kafka: just e2e"]
 async fn dry_run_needs_no_brokers_and_sends_nothing() {
