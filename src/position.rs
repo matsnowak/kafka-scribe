@@ -43,10 +43,10 @@ impl Position {
                 .map(Self::Timestamp)
                 .map_err(|_| PositionError(input.to_owned()));
         }
-        if let Ok(time) = humantime::parse_rfc3339_weak(text) {
-            return Ok(Self::Timestamp(epoch_millis(time)));
+        if let Some(millis) = parse_time(text) {
+            return Ok(Self::Timestamp(millis));
         }
-        if let Ok(age) = humantime::parse_duration(text) {
+        if let Ok(age) = parse_duration(text) {
             let time = now.checked_sub(age).unwrap_or(UNIX_EPOCH);
             return Ok(Self::Timestamp(epoch_millis(time)));
         }
@@ -61,12 +61,37 @@ pub fn epoch_millis(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// Parses an RFC 3339 time into epoch milliseconds. A time without an offset
+/// (`2026-12-09 14:00:00`) is read as UTC.
+fn parse_time(text: &str) -> Option<i64> {
+    if let Ok(timestamp) = text.parse::<jiff::Timestamp>() {
+        return Some(timestamp.as_millisecond());
+    }
+    let civil = text.parse::<jiff::civil::DateTime>().ok()?;
+    let zoned = civil.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?;
+    Some(zoned.timestamp().as_millisecond())
+}
+
+/// Parses a duration such as `15m`, `2h 30m`, `90s` or `1d`.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let invalid = || format!("`{text}` is not a duration; try `30s`, `15m` or `2h 30m`");
+    let span: jiff::Span = text.trim().parse().map_err(|_| invalid())?;
+    let duration = span
+        .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+        .map_err(|_| invalid())?;
+    Duration::try_from(duration).map_err(|_| invalid())
+}
+
+/// Formats a duration as `2m 5s`, to whole seconds.
+pub fn format_duration(duration: Duration) -> String {
+    let seconds = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+    format!("{:#}", jiff::SignedDuration::from_secs(seconds))
+}
+
 /// Formats epoch milliseconds as an RFC 3339 UTC timestamp.
 pub fn format_millis(millis: i64) -> String {
-    match u64::try_from(millis) {
-        Ok(ms) => {
-            humantime::format_rfc3339_millis(UNIX_EPOCH + Duration::from_millis(ms)).to_string()
-        }
+    match jiff::Timestamp::from_millisecond(millis) {
+        Ok(timestamp) => format!("{timestamp:.3}"),
         Err(_) => format!("{millis}ms"),
     }
 }
@@ -125,6 +150,17 @@ mod tests {
         let err = Position::parse("yesterday-ish", now()).unwrap_err();
         assert!(err.to_string().contains("RFC 3339"), "{err}");
         assert!(Position::parse("", now()).is_err());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("10s"), Ok(Duration::from_secs(10)));
+        assert_eq!(parse_duration("2h30m"), Ok(Duration::from_secs(9_000)));
+        assert_eq!(parse_duration("1d"), Ok(Duration::from_secs(86_400)));
+        assert!(parse_duration("soon").is_err());
+        assert!(parse_duration("-5m").is_err());
+        assert_eq!(format_duration(Duration::from_secs(125)), "2m 5s");
+        assert_eq!(format_duration(Duration::from_millis(900)), "0s");
     }
 
     #[test]

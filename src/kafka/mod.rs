@@ -134,6 +134,31 @@ mod tests {
         assert!(parse_properties("=value").is_err());
     }
 
+    /// The README promises these; a change of build features must not drop them.
+    #[test]
+    fn librdkafka_is_built_with_tls_sasl_and_every_codec() {
+        let features = ClientConfig::new()
+            .create_native_config()
+            .unwrap()
+            .get("builtin.features")
+            .unwrap();
+        for feature in [
+            "ssl",
+            "sasl_plain",
+            "sasl_scram",
+            "sasl_oauthbearer",
+            "gzip",
+            "snappy",
+            "lz4",
+            "zstd",
+        ] {
+            assert!(
+                features.split(',').any(|f| f == feature),
+                "librdkafka lacks `{feature}`; it has: {features}"
+            );
+        }
+    }
+
     #[test]
     fn user_properties_override_defaults() {
         let options = ClientOptions {

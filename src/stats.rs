@@ -14,7 +14,7 @@ use base64::Engine;
 use serde::Serialize;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-use crate::position::format_millis;
+use crate::position::{format_duration, format_millis};
 use crate::record::Record;
 
 /// Reads a capture (JSON Lines) and summarizes it. Blank lines are skipped.
@@ -351,7 +351,7 @@ impl Report {
                 label("time range"),
                 range.first_rfc3339,
                 range.last_rfc3339,
-                humantime::format_duration(Duration::from_secs(secs)),
+                format_duration(Duration::from_secs(secs)),
             );
         }
 

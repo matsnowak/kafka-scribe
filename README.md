@@ -1,99 +1,223 @@
 # kafka-scribe
 
-A high-performance CLI tool for Kafka message capture, analysis, and replay.
+[![CI](https://github.com/matsnowak/kafka-scribe/actions/workflows/ci.yml/badge.svg)](https://github.com/matsnowak/kafka-scribe/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Project Status
+Record Kafka traffic to plain files. Replay it anywhere, exactly.
 
-🚧 **Currently in Development - MVP Phase** 🚧
+`kscribe` captures messages from a topic into [JSON Lines](https://jsonlines.org):
+one message per line, with its key, value, headers, partition, offset and
+timestamp. You inspect and edit the file with `grep` and `jq`, and replay it to
+any topic on any cluster. What comes out is byte-for-byte what went in.
 
-This project is in active development. The basic project scaffolding is complete, but core functionality is still being implemented. See the [task list](kafka_scribe_task_list.md) for current progress.
-
-## Overview
-
-**kafka-scribe** will enable developers and operators to:
-
-1. **Store** messages from Kafka topics to files or databases
-2. **Analyze** messages using familiar tools (grep, jq, SQL)
-3. **Replay** messages back to Kafka with optional transformations
-
-## Architecture
-
-The tool follows a three-stage workflow:
-- **Store** → **Analyze** → **Replay**
-
-Built with a modular Rust architecture featuring pluggable storage backends and message format handlers.
-
-## Current Implementation
-
-### ✅ Completed
-- Project scaffolding with full module structure
-- CLI interface framework with clap
-- Core data structures (`KafkaMessage`, error handling, configuration)
-- Storage backend trait definitions
-- Comprehensive test setup
-
-### 🚧 In Progress
-- Command implementations (store, replay, stats)
-- Kafka integration (consumer/producer)
-- File-based storage backends
-
-### 📋 Planned Features
-- Database storage (SQLite, PostgreSQL)
-- Message format support (JSON, Avro, Protobuf)
-- Interactive replay modes
-- JavaScript transformations
-- Performance optimizations
-
-## Development
-
-```bash
-# Build the project
-cargo build
-
-# Run tests
-cargo test
-
-# Check CLI help (currently shows placeholder commands)
-cargo run -- --help
-
-# View available subcommands
-cargo run -- store --help
-cargo run -- replay --help
-cargo run -- stats --help
+```console
+DEMO_BLOCK
 ```
 
-### Local Kafka Environment
+## Why
 
-For development and testing, a Docker Compose configuration is provided in `tests/fixtures/docker-compose.yml`:
+Reproducing a production bug usually starts with "I need those exact messages
+in staging". General-purpose Kafka CLIs are good at looking at a topic; getting
+the messages back out with the same keys, headers, partitions and timestamps
+is where scripts start to appear. kscribe is that script, written once:
 
-```bash
-# Start the Kafka environment
-cd tests/fixtures
-docker-compose up -d
+- **Lossless.** Binary payloads, null and empty values, duplicate headers and
+  header order all survive the round trip. [Format specification](docs/format.md).
+- **Safe to point at production.** Capture never joins a consumer group and
+  never commits an offset. It needs read access to the topic and nothing else.
+- **Bounded.** A capture reads up to the end of the topic as it was when the
+  command started, then exits. No idle timeouts, no Ctrl-C guesswork.
+- **Faithful replay.** Same partition, same timestamp, same order per
+  partition, with an idempotent producer. Optionally at the original pace, or
+  ten times faster.
+- **Composable.** Captures go to standard output and replays read standard
+  input, so `jq`, `grep`, `zstd` and `ssh` fit in between.
 
-# Access Kafka UI
-# Open http://localhost:8080 in your browser
+## Install
 
-# Stop the Kafka environment
-docker-compose down
+Prebuilt binaries for Linux (x86_64, aarch64) and macOS (Apple silicon) are
+attached to each [release](https://github.com/matsnowak/kafka-scribe/releases).
+
+From source, with a Rust toolchain, cmake, a C/C++ compiler, perl and make:
+
+```sh
+cargo install --git https://github.com/matsnowak/kafka-scribe --locked
 ```
 
-The Docker Compose setup includes:
-- Zookeeper
-- Kafka broker
-- Kafka UI - a web interface for managing and monitoring Kafka
+The build compiles librdkafka and OpenSSL and links them statically, so the
+binary has no runtime dependencies. It takes a few minutes. Windows is not
+supported yet.
 
-## Documentation
+Shell completions: `kscribe completions bash|zsh|fish|powershell|elvish`.
 
-- [Design Document](docs/design-document.md) - Complete technical specification
-- [Architecture Decisions](docs/ARCHITECTURE_DECISIONS.md) - Key design choices
-- [Implementation Guide](docs/IMPLEMENTATION_GUIDE.md) - Development guidelines
-- [Task List](kafka_scribe_task_list.md) - Current development progress
+## Try it in two minutes
+
+The repository ships a single-node Kafka and a demo script:
+
+```sh
+git clone https://github.com/matsnowak/kafka-scribe && cd kafka-scribe
+docker compose up -d --wait      # broker on localhost:19092
+scripts/demo.sh                  # fills a topic, captures, summarizes, replays
+docker compose down -v
+```
+
+## Usage
+
+Set the brokers once, or pass `-b` to each command:
+
+```sh
+export KSCRIBE_BROKERS=kafka-1:9092,kafka-2:9092
+```
+
+### Capture
+
+```sh
+# Everything in the topic right now
+kscribe capture orders -o orders.jsonl
+
+# The last 15 minutes of one customer
+kscribe capture orders --from 15m --key-regex '^customer-42$' -o c42.jsonl
+
+# An incident window, two partitions only
+kscribe capture orders --from 2026-12-09T14:00:00Z --until 2026-12-09T14:05:00Z -p 0,3
+
+# Tail new messages until Ctrl-C
+kscribe capture orders --follow | jq -r '.value | fromjson | .status'
+```
+
+| Option | Meaning |
+| ------ | ------- |
+| `-o, --output PATH` | File to write. Standard output when omitted. Created with mode `0600`; an existing file is kept unless `--force`. |
+| `--from POSITION` | Where to start: `beginning` (default), `end`, an RFC 3339 time, epoch milliseconds, or an age such as `15m` or `2h 30m`. |
+| `--until POSITION` | Where to stop, same grammar. Default `end`: the end of the topic when the command starts. |
+| `-f, --follow` | Keep reading new messages until interrupted. Starts from `end` unless `--from` is given. |
+| `-n, --count N` | Stop after N messages. |
+| `-p, --partitions N,N` | Read only these partitions. |
+| `-k, --key-regex`, `--value-regex` | Keep messages whose key or value matches. Patterns run on raw bytes. |
+| `--header NAME=VALUE` | Keep messages carrying this header. Repeatable. |
+
+### Replay
+
+```sh
+# Exactly as recorded, into another cluster
+kscribe replay orders.jsonl -b staging:9092 --topic orders
+
+# At ten times the original pace
+kscribe replay orders.jsonl --topic orders --speed 10
+
+# Edit on the way in
+jq -c 'select(.key == "customer-42") | .value |= (fromjson | .status = "retry" | tojson)' orders.jsonl \
+  | kscribe replay - --topic orders --timestamps now --add-header replayed-by=kscribe
+
+# Validate a file without contacting a broker
+kscribe replay orders.jsonl --topic orders --dry-run
+```
+
+| Option | Meaning |
+| ------ | ------- |
+| `-t, --topic TOPIC` | Destination. Required, and it must exist: kscribe never creates topics. |
+| `--partition original\|key` | `original` (default) sends each message to the partition it was recorded from. `key` partitions by key with murmur2, as a Java producer would. |
+| `--timestamps original\|now` | Keep the recorded timestamps (default) or use the time of sending. |
+| `--speed FACTOR` | Keep the recorded spacing between messages, sped up by this factor. `1` is real time. |
+| `--rate N` | Send N messages per second. |
+| `--add-header NAME=VALUE` | Append a header to every message. Repeatable. |
+| `-n, --count N` | Stop after N messages. |
+| `--dry-run` | Parse and validate, send nothing. |
+
+Without `--speed` or `--rate`, replay runs as fast as the cluster accepts.
+Reading stops at the first failed delivery and the exit status is non-zero.
+
+### Stats
+
+```sh
+kscribe stats orders.jsonl          # text
+kscribe stats orders.jsonl --json   # for scripts
+```
+
+Counts, time range, offset range and gaps per partition, key cardinality and
+the most frequent keys, value sizes, tombstones, and header usage. It reads the
+file only and needs no broker.
+
+### Secured clusters
+
+Any [librdkafka property](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md)
+can be set with `-X name=value` or in a properties file. Keep credentials in
+the file, not on the command line:
+
+```properties
+# prod.properties (chmod 600)
+security.protocol=SASL_SSL
+sasl.mechanism=SCRAM-SHA-512
+sasl.username=debugger
+sasl.password=...
+```
+
+```sh
+kscribe capture orders -b broker:9093 -F prod.properties -o orders.jsonl
+```
+
+TLS and SASL PLAIN, SCRAM and OAUTHBEARER are built in. Kerberos (GSSAPI) is
+not.
+
+## Recipes
+
+```sh
+# Which statuses appear, and how often?
+jq -r '.value | fromjson | .status' orders.jsonl | sort | uniq -c
+
+# Messages with a given header value
+jq -c 'select(any(.headers[]; .key == "tenant" and .value == "acme"))' orders.jsonl
+
+# Human-readable timestamps
+jq -r '[(.timestamp / 1000 | todate), .key] | @tsv' orders.jsonl
+
+# Query with SQL
+duckdb -c "select key, count(*) from read_json_auto('orders.jsonl') group by 1 order by 2 desc"
+
+# Copy a slice between clusters without a file
+kscribe capture orders -b prod:9092 --from 1h | kscribe replay - -b staging:9092 --topic orders
+
+# Keep captures small
+kscribe capture orders | zstd > orders.jsonl.zst
+zstd -dc orders.jsonl.zst | kscribe replay - --topic orders
+```
+
+## What is and is not preserved
+
+| Preserved on replay | Not preserved |
+| ------------------- | ------------- |
+| Key and value bytes, including null versus empty | Offsets (the broker assigns new ones) |
+| Header order, duplicate keys, null and binary header values | Transaction boundaries and producer ids |
+| Partition (with `--partition original`) | Ordering across partitions (order within a partition is kept) |
+| Timestamp (with `--timestamps original`) | Broker-side timestamps on topics configured for `LogAppendTime` |
+
+kscribe does not decode Avro or Protobuf. Such payloads are stored as base64
+and replayed unchanged, which is what a faithful replay needs.
+
+## Related tools
+
+- [kcat](https://github.com/edenhill/kcat) is the general-purpose Kafka CLI:
+  producing and consuming by hand, listing metadata, many output formats. Use
+  it to look around. kscribe covers the round trip: what it writes, it can
+  send back unchanged.
+- MirrorMaker 2 and cluster linking replicate topics continuously between
+  clusters. kscribe is for bounded slices that you keep as files, review, edit
+  and replay on demand.
+
+## Status
+
+kafka-scribe is at 0.1: the three commands above work and are covered by unit
+tests and an end-to-end suite that runs against Apache Kafka 3.9 and 4.1 in CI.
+The capture format is stable ([policy](docs/format.md#stability)); command-line
+flags may still change before 1.0. The roadmap lives in the
+[issue tracker](https://github.com/matsnowak/kafka-scribe/issues).
 
 ## Contributing
 
-This project follows the task-driven development approach outlined in the task list. See `kafka_scribe_task_list.md` for current priorities and implementation status.
+`just check` runs the lints and unit tests, `just kafka-up && just e2e` runs
+the end-to-end suite. See [CONTRIBUTING.md](CONTRIBUTING.md), the
+[design decisions](docs/adr/) and [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT
+[MIT](LICENSE)

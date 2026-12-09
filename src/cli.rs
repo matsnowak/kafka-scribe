@@ -12,7 +12,7 @@ use kafka_scribe::filter::{parse_key_value, Filter};
 use kafka_scribe::kafka::sink::KafkaSink;
 use kafka_scribe::kafka::source::{KafkaSource, SourceOptions};
 use kafka_scribe::kafka::{load_properties_file, ClientOptions};
-use kafka_scribe::position::Position;
+use kafka_scribe::position::{format_duration, parse_duration, Position};
 use kafka_scribe::record::Header;
 use kafka_scribe::replay::{
     replay, DryRunSink, Pace, Partitioning, ReplayEnd, ReplayOptions, ReplaySummary, Timestamps,
@@ -133,7 +133,7 @@ struct ConnectionArgs {
         long,
         value_name = "DURATION",
         default_value = "10s",
-        value_parser = humantime::parse_duration,
+        value_parser = parse_duration,
         help_heading = "Connection"
     )]
     timeout: Duration,
@@ -647,7 +647,7 @@ fn format_elapsed(elapsed: Duration) -> String {
     } else if elapsed < Duration::from_secs(60) {
         format!("{:.1}s", elapsed.as_secs_f64())
     } else {
-        humantime::format_duration(Duration::from_secs(elapsed.as_secs())).to_string()
+        format_duration(elapsed)
     }
 }
 
