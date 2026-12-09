@@ -577,20 +577,32 @@ async fn open_input(path: &Path) -> anyhow::Result<Input> {
 ///
 /// Captures can hold production data, so files are created readable by the
 /// owner only, and an existing file is not overwritten unless `force` is set.
+///
+/// On Unix a forced overwrite never writes through a symbolic link and never
+/// changes the mode of a special file. A regular file or a link is replaced
+/// by a new file with mode 0600. A FIFO or a device is opened as it is.
 async fn open_output(path: Option<&Path>, force: bool) -> anyhow::Result<(Output, Option<String>)> {
     let Some(path) = path.filter(|path| !is_stdio(path)) else {
         return Ok((Box::new(BufWriter::new(tokio::io::stdout())), None));
     };
-    let mut open = tokio::fs::OpenOptions::new();
-    open.write(true);
-    if force {
-        open.create(true).truncate(true);
+    let file = if force {
+        open_forced(path).await?
     } else {
-        open.create_new(true);
-    }
+        create_exclusive(path).await?
+    };
+    Ok((
+        Box::new(BufWriter::new(file)),
+        Some(path.display().to_string()),
+    ))
+}
+
+/// Creates `path`, failing if anything exists there. The mode is 0600.
+async fn create_exclusive(path: &Path) -> anyhow::Result<tokio::fs::File> {
+    let mut open = tokio::fs::OpenOptions::new();
+    open.write(true).create_new(true);
     #[cfg(unix)]
     open.mode(0o600);
-    let file = open.open(path).await.map_err(|error| {
+    open.open(path).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             anyhow::anyhow!(
                 "{} already exists; pass --force to overwrite it",
@@ -599,24 +611,99 @@ async fn open_output(path: Option<&Path>, force: bool) -> anyhow::Result<(Output
         } else {
             anyhow::Error::new(error).context(format!("creating {}", path.display()))
         }
-    })?;
-    // `mode` applies only to a file being created; an overwritten file keeps
-    // its old permissions unless they are set again.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .await
-            .with_context(|| format!("restricting access to {}", path.display()))?;
-    }
-    Ok((
-        Box::new(BufWriter::new(file)),
-        Some(path.display().to_string()),
-    ))
+    })
 }
 
-/// Resolves on Ctrl-C or, on Unix, SIGTERM.
-async fn shutdown_signal() {
+#[cfg(not(unix))]
+async fn open_forced(path: &Path) -> anyhow::Result<tokio::fs::File> {
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .await
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+#[cfg(unix)]
+async fn open_forced(path: &Path) -> anyhow::Result<tokio::fs::File> {
+    // A name can appear between the look and the create. Go round once more.
+    for _ in 0..2 {
+        match tokio::fs::symlink_metadata(path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut open = tokio::fs::OpenOptions::new();
+                open.write(true).create_new(true).mode(0o600);
+                match open.open(path).await {
+                    Ok(file) => return Ok(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error)
+                            .context(format!("creating {}", path.display())))
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("inspecting {}", path.display()))
+                )
+            }
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                return replace_file(path).await;
+            }
+            Ok(_) => {
+                // A FIFO, a device or a directory: write to it as it is.
+                return tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .await
+                    .with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    }
+    bail!(
+        "creating {}: the path keeps changing while it is opened",
+        path.display()
+    )
+}
+
+/// Puts a new file with mode 0600 in place of the file or link at `path`.
+///
+/// The new file is created beside `path` and renamed onto it. The rename
+/// replaces the directory entry, so a link is replaced and never followed.
+#[cfg(unix)]
+async fn replace_file(path: &Path) -> anyhow::Result<tokio::fs::File> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or_default();
+    let temporary = directory.join(format!(
+        ".{name}.kscribe-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    let mut open = tokio::fs::OpenOptions::new();
+    open.write(true).create_new(true).mode(0o600);
+    let file = open
+        .open(&temporary)
+        .await
+        .with_context(|| format!("creating {}", path.display()))?;
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(anyhow::Error::new(error).context(format!("replacing {}", path.display())));
+    }
+    Ok(file)
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM. Used when the two-signal task
+/// below cannot be set up.
+async fn single_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -629,6 +716,42 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Returns a future that resolves on the first SIGINT or SIGTERM.
+///
+/// On Unix a background task owns the signal streams. A second signal ends
+/// the process at once with status 130, even when the command is stuck and
+/// nothing polls the returned future. If a handler cannot be installed, the
+/// future reacts to the first signal only.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
+            let (first, receiver) = futures::channel::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                let _ = first.send(());
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                eprintln!("interrupted again; exiting without finishing");
+                std::process::exit(i32::from(EXIT_INTERRUPTED));
+            });
+            return futures::future::Either::Left(async move {
+                let _ = receiver.await;
+            });
+        }
+    }
+    futures::future::Either::Right(single_shutdown_signal())
 }
 
 fn plural(count: u64, noun: &str) -> String {
@@ -735,5 +858,119 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_millis(420)), "420ms");
         assert_eq!(format_elapsed(Duration::from_millis(2_500)), "2.5s");
         assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 5s");
+    }
+
+    async fn write_all(out: &mut Output, text: &str) {
+        use tokio::io::AsyncWriteExt;
+        out.write_all(text.as_bytes()).await.unwrap();
+        out.flush().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_overwrite_replaces_a_regular_file_with_mode_0600() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("out.jsonl");
+        std::fs::write(&path, "old old old old").unwrap();
+        set_mode(&path, 0o644);
+        let (mut out, _) = open_output(Some(&path), true).await.unwrap();
+        write_all(&mut out, "new").await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(mode_of(&path), 0o600);
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1, "temporary file left behind: {names:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_open_replaces_a_symbolic_link_without_following_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        set_mode(&victim, 0o644);
+        let path = dir.path().join("out.jsonl");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let (mut out, _) = open_output(Some(&path), true).await.unwrap();
+        write_all(&mut out, "new").await;
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(mode_of(&victim), 0o644);
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_open_replaces_a_dangling_symbolic_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("missing");
+        let path = dir.path().join("out.jsonl");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let (mut out, _) = open_output(Some(&path), true).await.unwrap();
+        write_all(&mut out, "new").await;
+        assert!(!target.exists());
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn existing_file_is_kept_without_force() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("out.jsonl");
+        std::fs::write(&path, "keep").unwrap();
+        let error = open_output(Some(&path), false).await.err().unwrap();
+        assert!(
+            error.to_string().contains("already exists; pass --force"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_open_creates_a_missing_file_with_mode_0600() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("out.jsonl");
+        let (mut out, _) = open_output(Some(&path), true).await.unwrap();
+        write_all(&mut out, "new").await;
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_open_keeps_the_mode_of_a_special_file() {
+        let path = Path::new("/dev/null");
+        let before = mode_of(path);
+        let (mut out, _) = open_output(Some(path), true).await.unwrap();
+        write_all(&mut out, "bytes").await;
+        assert_eq!(mode_of(path), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forced_open_of_a_directory_names_the_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let error = open_output(Some(dir.path()), true).await.err().unwrap();
+        assert!(
+            format!("{error:#}").contains(&dir.path().display().to_string()),
+            "{error:#}"
+        );
     }
 }

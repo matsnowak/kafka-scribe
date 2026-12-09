@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   known. Before, a replay whose input was already queued delivered the records
   after the refused one and left a gap. A paced replay (`--speed`, `--rate`)
   now notices a failure while it waits instead of at the next record.
+- `kscribe capture` and `kscribe replay`: a second Ctrl-C (or SIGTERM) now
+  ends the process at once with status 130 and a line on standard error.
+  Before, only the first signal was handled, so a capture stuck writing to a
+  pipe nobody reads could be stopped only with SIGKILL.
 
 ### Security
 
@@ -39,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are printed as escapes (`\u{1b}`) in the text report. Before, a message key
   holding terminal escape sequences was written to the terminal as is. The
   `--json` report was not affected.
+- `kscribe capture -o PATH --force` no longer writes through a symbolic link.
+  Before, a link at PATH had its target truncated and its mode changed. Now a
+  forced overwrite replaces the file (or the link) with a new file that has
+  mode 0600, so other hard links to the old file keep the old content. A
+  special file such as `/dev/null` or a FIFO is opened as it is and keeps its
+  mode.
 
 ## [0.1.0] - 2026-12-09
 
