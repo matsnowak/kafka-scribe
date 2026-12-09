@@ -791,6 +791,8 @@ fn produce_in_transaction(topic: &str, values: &[&str], commit: bool) {
             .map_err(|(error, _)| error)
             .unwrap();
     }
+    // Delivery reports have to be served before the transaction can end.
+    producer.flush(wait).unwrap();
     if commit {
         producer.commit_transaction(wait).unwrap();
     } else {
@@ -821,10 +823,11 @@ async fn transaction_markers_and_aborted_records_are_not_reported_as_missing() {
         let outcome = run(&["capture", topic, "-o", path_str(&file)]);
         outcome.assert_success();
         assert_eq!(values(&read_capture(&file)), expected);
-        // Every offset up to the end was read or skipped on purpose, so the
-        // warning about a partition that ended early must not appear.
+        // Every offset up to the end was read or skipped on purpose, so
+        // neither kscribe's warning about a partition that ended early nor
+        // the client library's own end-of-partition notice may appear.
         assert!(
-            !outcome.stderr.contains("ended at offset"),
+            !outcome.stderr.contains("ended at offset") && !outcome.stderr.contains("WARN"),
             "{}",
             outcome.stderr
         );
