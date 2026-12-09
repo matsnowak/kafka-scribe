@@ -1,0 +1,22 @@
+name: Advisories
+
+# CI checks dependencies only when something is pushed. An advisory published
+# against a dependency in between would go unnoticed, so check weekly as well.
+on:
+  schedule:
+    # Mondays 04:40 UTC.
+    - cron: "40 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: RustSec advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
