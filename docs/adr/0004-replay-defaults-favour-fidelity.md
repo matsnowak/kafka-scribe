@@ -19,7 +19,8 @@ client's default, so records land where a JVM producer would put them.
 `--timestamps now` drops the recorded timestamps.
 
 The target topic must exist. Topic auto-creation is disabled on the producer,
-and `--topic` is mandatory: the topic named in the capture is never used as an
+after the user's own properties so that it cannot be switched back on, and
+`--topic` is mandatory: the topic named in the capture is never used as an
 implicit destination.
 
 Reading stops at the first failed delivery, and the exit status is non-zero.

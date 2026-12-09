@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kscribe capture` no longer commits offsets when the user's properties ask
+  for it. With `-X group.id=<a real group> -X enable.auto.commit=true`, or the
+  same in a properties file shared with a consumer, a capture overwrote that
+  group's committed offsets. `enable.auto.commit`, `enable.auto.offset.store`
+  and `allow.auto.create.topics` are now always off, and a value that is
+  overruled is reported.
+- `kscribe replay` and `kscribe capture` no longer create a missing topic when
+  the user's properties set `allow.auto.create.topics=true`.
 - `kscribe replay`: a record the broker refuses is no longer followed by later
   records on the same partition. The producer now runs with librdkafka's
   gapless guarantee and drops queued records as soon as the first failure is

@@ -122,6 +122,31 @@ fn topic_exists(name: &str) -> bool {
         .any(|t| t.name() == name && t.error().is_none() && !t.partitions().is_empty())
 }
 
+/// Checks for a few seconds that the topic does not appear. A broker creates
+/// a topic a moment after the request that caused it, so looking once, right
+/// after the command, proves nothing.
+fn assert_stays_missing(name: &str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        assert!(!topic_exists(name), "{what} created the topic {name}");
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The offset `group` has committed for partition 0 of `topic`, if any.
+fn committed_offset(group: &str, topic: &str) -> Option<i64> {
+    let consumer: BaseConsumer = client_config().set("group.id", group).create().unwrap();
+    let mut partitions = rdkafka::TopicPartitionList::new();
+    partitions.add_partition(topic, 0);
+    let committed = consumer
+        .committed_offsets(partitions, Duration::from_secs(10))
+        .unwrap();
+    match committed.find_partition(topic, 0).unwrap().offset() {
+        rdkafka::Offset::Offset(offset) => Some(offset),
+        _ => None,
+    }
+}
+
 /// Messages in the topic, counted from the broker's watermarks.
 fn message_count(name: &str) -> i64 {
     let consumer = meta_consumer();
@@ -535,6 +560,39 @@ async fn capture_exits_on_its_own_and_commits_no_consumer_group() {
 
     let groups = group_names();
     assert!(!groups.iter().any(|g| g == "kscribe"), "groups: {groups:?}");
+    assert_eq!(committed_offset("kscribe", &topic), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn capture_commits_nothing_even_when_the_properties_ask_for_it() {
+    let topic = new_topic("no-commit", 1).await;
+    produce(&topic, &numbered(200, 1)).await;
+    let dir = TempDir::new().unwrap();
+    let group = topic_name("shared-group");
+
+    // What a properties file shared with an ordinary consumer may hold.
+    let records = capture(
+        &dir,
+        &topic,
+        &[
+            "-X",
+            &format!("group.id={group}"),
+            "-X",
+            "enable.auto.commit=true",
+            "-X",
+            "enable.auto.offset.store=true",
+            "-X",
+            "auto.commit.interval.ms=10",
+        ],
+    );
+    assert_eq!(records.len(), 200);
+
+    assert_eq!(
+        committed_offset(&group, &topic),
+        None,
+        "capture committed offsets to {group}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +896,28 @@ async fn unknown_topic_is_an_error_for_capture_and_replay_and_is_not_created() {
         replayed.stderr
     );
 
-    assert!(!topic_exists(&missing), "replay created the topic");
+    assert_stays_missing(&missing, "capture or replay");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn no_topic_is_created_even_when_the_properties_allow_it() {
+    let dir = TempDir::new().unwrap();
+    let allow = ["-X", "allow.auto.create.topics=true"];
+
+    let missing = topic_name("missing-capture");
+    let out = dir.path().join("out.jsonl");
+    let mut args = vec!["capture", &missing, "-o", path_str(&out)];
+    args.extend_from_slice(&allow);
+    run(&args).assert_failure();
+    assert_stays_missing(&missing, "capture");
+
+    let missing = topic_name("missing-replay");
+    let input = write_file(&dir, "in.jsonl", &capture_lines(&numbered(1, 1), &missing));
+    let mut args = vec!["replay", path_str(&input), "--topic", &missing];
+    args.extend_from_slice(&allow);
+    run(&args).assert_failure();
+    assert_stays_missing(&missing, "replay");
 }
 
 // ---------------------------------------------------------------------------

@@ -73,23 +73,31 @@ impl KafkaSource {
     /// Makes blocking calls to the cluster, each bounded by
     /// [`ClientOptions::timeout`].
     pub fn connect(client: &ClientOptions, options: &SourceOptions) -> anyhow::Result<Self> {
-        let mut config = client.config(&[
-            // librdkafka refuses to assign partitions without a group id. The
-            // group is never joined and nothing is committed to it; it is a
-            // label only. Override it with `-X group.id=...` where ACLs
-            // restrict group names.
-            ("group.id", "kscribe"),
-            ("enable.auto.commit", "false"),
-            ("enable.auto.offset.store", "false"),
-            // If retention removes the offset we are about to read, fail
-            // rather than skip ahead without saying so.
-            ("auto.offset.reset", "error"),
-        ]);
-        // Set after the user's properties: a bounded capture relies on the
-        // end-of-partition event to finish.
-        config.set(
-            "enable.partition.eof",
-            if options.follow { "false" } else { "true" },
+        let config = client.config(
+            &[
+                // librdkafka refuses to assign partitions without a group id.
+                // The group is never joined and nothing is committed to it; it
+                // is a label only. Override it with `-X group.id=...` where
+                // ACLs restrict group names.
+                ("group.id", "kscribe"),
+                // If retention removes the offset we are about to read, fail
+                // rather than skip ahead without saying so.
+                ("auto.offset.reset", "error"),
+            ],
+            &[
+                // A capture never commits, whatever group the user names: a
+                // real group's offsets must survive being captured.
+                ("enable.auto.commit", "false"),
+                ("enable.auto.offset.store", "false"),
+                // Reading a misspelt topic must not create it.
+                ("allow.auto.create.topics", "false"),
+                // A bounded capture relies on the end-of-partition event to
+                // finish.
+                (
+                    "enable.partition.eof",
+                    if options.follow { "false" } else { "true" },
+                ),
+            ],
         );
         let context = QuietContext::default();
         let consumer: StreamConsumer<QuietContext> = config
