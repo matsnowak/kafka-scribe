@@ -55,3 +55,8 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# Local captures and agent worktrees
+/stores/
+/*.jsonl
+/.claude/worktrees/

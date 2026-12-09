@@ -1,0 +1,484 @@
+//! Replay: read a JSON Lines capture and hand its records to a sink.
+//!
+//! This module knows nothing about Kafka. It decodes lines, decides the
+//! partition and timestamp each record is sent with, paces the stream, and
+//! hands [`OutgoingRecord`]s to a [`RecordSink`]. The Kafka side lives in
+//! [`crate::kafka::sink`].
+
+use std::future::Future;
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::time::Instant;
+
+use crate::record::{Header, Record};
+
+/// A record on its way to a topic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingRecord {
+    /// Target partition, or `None` to let the sink partition by key.
+    pub partition: Option<i32>,
+    /// Timestamp to stamp on the message, or `None` for the time of sending.
+    pub timestamp: Option<i64>,
+    /// Message key.
+    pub key: Option<Vec<u8>>,
+    /// Message value.
+    pub value: Option<Vec<u8>>,
+    /// Message headers, in order.
+    pub headers: Vec<Header>,
+}
+
+/// What became of the records handed to a sink.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeliveryReport {
+    /// Records the destination acknowledged.
+    pub delivered: u64,
+    /// Records the destination rejected or that timed out.
+    pub failed: u64,
+    /// The first failure, for the error message.
+    pub first_error: Option<String>,
+}
+
+/// A destination for replayed records.
+pub trait RecordSink {
+    /// Queues one record. Records must reach a given partition in the order
+    /// they were queued.
+    fn send(&mut self, record: OutgoingRecord) -> impl Future<Output = anyhow::Result<()>>;
+
+    /// Deliveries confirmed or failed so far, without waiting.
+    fn progress(&mut self) -> DeliveryReport;
+
+    /// Waits for every queued record to be acknowledged or to fail.
+    fn finish(&mut self) -> impl Future<Output = anyhow::Result<DeliveryReport>>;
+}
+
+/// How fast records are sent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pace {
+    /// As fast as the sink accepts them.
+    Max,
+    /// A fixed number of records per second.
+    Rate(f64),
+    /// The original spacing between record timestamps, divided by this factor:
+    /// `1.0` is real time, `10.0` is ten times faster.
+    Speed(f64),
+}
+
+/// Which partition a replayed record goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Partitioning {
+    /// The partition recorded in the capture; by key when the line has none.
+    #[default]
+    Original,
+    /// Chosen by the sink from the key.
+    Key,
+}
+
+/// Which timestamp a replayed record carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Timestamps {
+    /// The timestamp recorded in the capture.
+    #[default]
+    Original,
+    /// The time of sending.
+    Now,
+}
+
+/// How to replay a capture.
+#[derive(Debug, Clone)]
+pub struct ReplayOptions {
+    /// Sending speed.
+    pub pace: Pace,
+    /// Partition selection.
+    pub partitioning: Partitioning,
+    /// Timestamp selection.
+    pub timestamps: Timestamps,
+    /// Headers appended to every record.
+    pub add_headers: Vec<Header>,
+    /// Stop after this many records.
+    pub count: Option<u64>,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            pace: Pace::Max,
+            partitioning: Partitioning::default(),
+            timestamps: Timestamps::default(),
+            add_headers: Vec::new(),
+            count: None,
+        }
+    }
+}
+
+/// Why a replay ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayEnd {
+    /// Every line of the input was sent.
+    InputExhausted,
+    /// The `count` limit was reached.
+    CountReached,
+    /// The shutdown signal fired.
+    Interrupted,
+    /// The sink reported a failed delivery, so reading stopped.
+    DeliveryFailed,
+}
+
+/// The outcome of a replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySummary {
+    /// Records handed to the sink.
+    pub sent: u64,
+    /// What the sink reported once everything was flushed.
+    pub report: DeliveryReport,
+    /// Why the replay ended.
+    pub end: ReplayEnd,
+    /// Wall-clock duration.
+    pub elapsed: Duration,
+}
+
+/// Sends every record in `input` to `sink`.
+///
+/// Blank lines are skipped. A line that does not decode aborts the replay with
+/// an error naming the line; records before it have already been sent and are
+/// flushed. Reading stops at the first failed delivery.
+pub async fn replay<R, S>(
+    input: R,
+    sink: &mut S,
+    options: &ReplayOptions,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<ReplaySummary>
+where
+    R: AsyncBufRead + Unpin,
+    S: RecordSink,
+{
+    let started = Instant::now();
+    let mut lines = input.lines();
+    let mut line_number = 0u64;
+    let mut sent = 0u64;
+    let mut pacer = Pacer::new(options.pace, started);
+    tokio::pin!(shutdown);
+
+    let outcome: anyhow::Result<ReplayEnd> = async {
+        loop {
+            if options.count.is_some_and(|limit| sent >= limit) {
+                return Ok(ReplayEnd::CountReached);
+            }
+            let line = tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(ReplayEnd::Interrupted),
+                line = lines.next_line() => line.context("reading input")?,
+            };
+            let Some(line) = line else {
+                return Ok(ReplayEnd::InputExhausted);
+            };
+            line_number += 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record = Record::from_json_line(&line)
+                .with_context(|| format!("line {line_number} is not a capture record"))?;
+
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(ReplayEnd::Interrupted),
+                () = pacer.wait(record.timestamp, sent) => {}
+            }
+
+            sink.send(outgoing(record, options))
+                .await
+                .with_context(|| format!("sending the record on line {line_number}"))?;
+            sent += 1;
+
+            if sink.progress().failed > 0 {
+                return Ok(ReplayEnd::DeliveryFailed);
+            }
+        }
+    }
+    .await;
+
+    // Whatever stopped the loop, wait for the records already queued.
+    let report = sink.finish().await;
+    let end = outcome?;
+    let report = report?;
+    let end = if report.failed > 0 {
+        ReplayEnd::DeliveryFailed
+    } else {
+        end
+    };
+    Ok(ReplaySummary {
+        sent,
+        report,
+        end,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn outgoing(record: Record, options: &ReplayOptions) -> OutgoingRecord {
+    let mut headers = record.headers;
+    headers.extend(options.add_headers.iter().cloned());
+    OutgoingRecord {
+        partition: match options.partitioning {
+            Partitioning::Original => record.partition,
+            Partitioning::Key => None,
+        },
+        timestamp: match options.timestamps {
+            Timestamps::Original => record.timestamp,
+            Timestamps::Now => None,
+        },
+        key: record.key,
+        value: record.value,
+        headers,
+    }
+}
+
+/// Decides when each record may be sent.
+struct Pacer {
+    pace: Pace,
+    started: Instant,
+    /// Timestamp of the first timestamped record, the origin of the timeline.
+    first_timestamp: Option<i64>,
+}
+
+impl Pacer {
+    fn new(pace: Pace, started: Instant) -> Self {
+        Self {
+            pace,
+            started,
+            first_timestamp: None,
+        }
+    }
+
+    /// Sleeps until the record with this timestamp, the `index`-th to be sent,
+    /// is due. Never sleeps for records that are already late.
+    async fn wait(&mut self, timestamp: Option<i64>, index: u64) {
+        let offset = match self.pace {
+            Pace::Max => return,
+            Pace::Rate(per_second) => Duration::from_secs_f64(index as f64 / per_second),
+            Pace::Speed(factor) => {
+                let Some(timestamp) = timestamp else { return };
+                let first = *self.first_timestamp.get_or_insert(timestamp);
+                let millis = timestamp.saturating_sub(first).max(0);
+                Duration::from_secs_f64(millis as f64 / 1000.0 / factor)
+            }
+        };
+        tokio::time::sleep_until(self.started + offset).await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+
+    /// Records what it is sent and when; optionally fails one delivery.
+    #[derive(Default)]
+    struct MemorySink {
+        sent: Vec<(Duration, OutgoingRecord)>,
+        fail_at: Option<usize>,
+        finished: bool,
+        started: Option<Instant>,
+    }
+
+    impl RecordSink for MemorySink {
+        async fn send(&mut self, record: OutgoingRecord) -> anyhow::Result<()> {
+            let started = *self.started.get_or_insert_with(Instant::now);
+            self.sent.push((started.elapsed(), record));
+            Ok(())
+        }
+
+        fn progress(&mut self) -> DeliveryReport {
+            let failed = self.fail_at.is_some_and(|at| self.sent.len() > at);
+            DeliveryReport {
+                delivered: self.sent.len() as u64 - u64::from(failed),
+                failed: u64::from(failed),
+                first_error: failed.then(|| "unknown partition".to_owned()),
+            }
+        }
+
+        async fn finish(&mut self) -> anyhow::Result<DeliveryReport> {
+            self.finished = true;
+            Ok(self.progress())
+        }
+    }
+
+    fn line(partition: i32, offset: i64, timestamp: i64) -> String {
+        Record {
+            topic: Some("orders".into()),
+            partition: Some(partition),
+            offset: Some(offset),
+            timestamp: Some(timestamp),
+            key: Some(format!("k{offset}").into_bytes()),
+            value: Some(format!("v{offset}").into_bytes()),
+            headers: vec![Header::text("trace", "abc")],
+        }
+        .to_json_line()
+    }
+
+    fn input(lines: &[String]) -> std::io::Cursor<Vec<u8>> {
+        std::io::Cursor::new(lines.join("\n").into_bytes())
+    }
+
+    #[tokio::test]
+    async fn preserves_partition_timestamp_key_value_and_headers_by_default() {
+        let mut sink = MemorySink::default();
+        let summary = replay(
+            input(&[line(2, 7, 1_000)]),
+            &mut sink,
+            &ReplayOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::InputExhausted);
+        assert_eq!(summary.sent, 1);
+        assert!(sink.finished);
+        assert_eq!(
+            sink.sent[0].1,
+            OutgoingRecord {
+                partition: Some(2),
+                timestamp: Some(1_000),
+                key: Some(b"k7".to_vec()),
+                value: Some(b"v7".to_vec()),
+                headers: vec![Header::text("trace", "abc")],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn key_partitioning_and_now_timestamps_drop_the_recorded_ones() {
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            partitioning: Partitioning::Key,
+            timestamps: Timestamps::Now,
+            add_headers: vec![Header::text("replayed", "true")],
+            ..ReplayOptions::default()
+        };
+        replay(input(&[line(2, 7, 1_000)]), &mut sink, &options, pending())
+            .await
+            .unwrap();
+
+        let record = &sink.sent[0].1;
+        assert_eq!(record.partition, None);
+        assert_eq!(record.timestamp, None);
+        assert_eq!(
+            record.headers,
+            vec![Header::text("trace", "abc"), Header::text("replayed", "true")]
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_lines_are_skipped_and_count_is_honoured() {
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            count: Some(2),
+            ..ReplayOptions::default()
+        };
+        let lines = [
+            line(0, 0, 1),
+            String::new(),
+            "   ".to_owned(),
+            line(0, 1, 2),
+            line(0, 2, 3),
+        ];
+        let summary = replay(input(&lines), &mut sink, &options, pending())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::CountReached);
+        assert_eq!(summary.sent, 2);
+    }
+
+    #[tokio::test]
+    async fn a_bad_line_is_reported_by_number_after_flushing_earlier_records() {
+        let mut sink = MemorySink::default();
+        let lines = [line(0, 0, 1), "{not json".to_owned(), line(0, 2, 3)];
+        let err = replay(input(&lines), &mut sink, &ReplayOptions::default(), pending())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("line 2"), "{err}");
+        assert_eq!(sink.sent.len(), 1);
+        assert!(sink.finished, "queued records must be flushed before failing");
+    }
+
+    #[tokio::test]
+    async fn reading_stops_at_the_first_failed_delivery() {
+        let mut sink = MemorySink {
+            fail_at: Some(1),
+            ..MemorySink::default()
+        };
+        let lines: Vec<_> = (0..10).map(|i| line(0, i, i)).collect();
+        let summary = replay(input(&lines), &mut sink, &ReplayOptions::default(), pending())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::DeliveryFailed);
+        assert_eq!(summary.sent, 2);
+        assert_eq!(summary.report.failed, 1);
+        assert_eq!(
+            summary.report.first_error.as_deref(),
+            Some("unknown partition")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speed_keeps_the_original_spacing_scaled() {
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace: Pace::Speed(10.0),
+            ..ReplayOptions::default()
+        };
+        // 0s, 1s, 5s apart in the capture; one late record in between.
+        let lines = [
+            line(0, 0, 10_000),
+            line(0, 1, 11_000),
+            line(1, 0, 9_000),
+            line(0, 2, 15_000),
+        ];
+        replay(input(&lines), &mut sink, &options, pending())
+            .await
+            .unwrap();
+
+        let at: Vec<_> = sink.sent.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, vec![0, 100, 100, 500]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_spaces_records_evenly() {
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace: Pace::Rate(4.0),
+            ..ReplayOptions::default()
+        };
+        let lines: Vec<_> = (0..4).map(|i| line(0, i, 0)).collect();
+        let summary = replay(input(&lines), &mut sink, &options, pending())
+            .await
+            .unwrap();
+
+        let at: Vec<_> = sink.sent.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, vec![0, 250, 500, 750]);
+        assert_eq!(summary.elapsed, Duration::from_millis(750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_a_paced_replay_and_flushes() {
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace: Pace::Rate(1.0),
+            ..ReplayOptions::default()
+        };
+        let lines: Vec<_> = (0..100).map(|i| line(0, i, 0)).collect();
+        let shutdown = tokio::time::sleep(Duration::from_millis(2_500));
+        let summary = replay(input(&lines), &mut sink, &options, shutdown)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.end, ReplayEnd::Interrupted);
+        assert_eq!(summary.sent, 3); // sent at 0s, 1s and 2s
+        assert!(sink.finished);
+    }
+}
