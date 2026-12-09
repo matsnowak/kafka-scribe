@@ -28,7 +28,9 @@ impl Filter {
     pub fn matches(&self, record: &Record) -> bool {
         let field_matches = |pattern: &Option<Regex>, field: &Option<Vec<u8>>| match pattern {
             None => true,
-            Some(pattern) => field.as_deref().is_some_and(|bytes| pattern.is_match(bytes)),
+            Some(pattern) => field
+                .as_deref()
+                .is_some_and(|bytes| pattern.is_match(bytes)),
         };
         field_matches(&self.key, &record.key)
             && field_matches(&self.value, &record.value)

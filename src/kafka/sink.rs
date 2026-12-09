@@ -1,0 +1,174 @@
+//! Writing to a topic as a [`RecordSink`].
+//!
+//! Records are queued in the order they arrive and the producer is idempotent,
+//! so each partition receives them in capture order even when a batch is
+//! retried.
+
+use std::time::Duration;
+
+use anyhow::bail;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::message::{Header as KafkaHeader, OwnedHeaders};
+use rdkafka::producer::future_producer::OwnedDeliveryResult;
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
+
+use super::{describe, ClientOptions, QuietContext};
+use crate::replay::{DeliveryReport, OutgoingRecord, RecordSink};
+
+/// Upper bound on records awaiting acknowledgement, which bounds memory when
+/// the input is read faster than the cluster accepts it.
+const MAX_IN_FLIGHT: usize = 10_000;
+
+/// How long to wait before retrying when librdkafka's queue is full.
+const QUEUE_FULL_BACKOFF: Duration = Duration::from_millis(20);
+
+/// A topic that replayed records are produced to.
+pub struct KafkaSink {
+    producer: FutureProducer<QuietContext>,
+    topic: String,
+    partition_count: i32,
+    in_flight: FuturesUnordered<DeliveryFuture>,
+    report: DeliveryReport,
+}
+
+impl KafkaSink {
+    /// Connects and checks that the target topic exists.
+    ///
+    /// The topic is never created implicitly: replaying into a misspelt topic
+    /// is an error, not a new topic.
+    pub fn connect(client: &ClientOptions, topic: &str) -> anyhow::Result<Self> {
+        let producer: FutureProducer<QuietContext> = client
+            .config(&[
+                ("enable.idempotence", "true"),
+                ("allow.auto.create.topics", "false"),
+                // The Java client's default, so `--partition key` lands records
+                // where a JVM producer would.
+                ("partitioner", "murmur2_random"),
+                ("message.timeout.ms", "30000"),
+            ])
+            .create_with_context(QuietContext)
+            .map_err(|e| describe(&e).context("creating the Kafka producer"))?;
+
+        let metadata = producer
+            .client()
+            .fetch_metadata(Some(topic), client.timeout)
+            .map_err(|e| {
+                describe(&e).context(format!("cannot reach the cluster at {}", client.brokers))
+            })?;
+        let partition_count = metadata
+            .topics()
+            .iter()
+            .find(|t| t.name() == topic && t.error().is_none())
+            .map(|t| t.partitions().len())
+            .unwrap_or(0);
+        if partition_count == 0 {
+            bail!(
+                "topic `{topic}` does not exist on {}; create it first",
+                client.brokers
+            );
+        }
+
+        Ok(Self {
+            producer,
+            topic: topic.to_owned(),
+            partition_count: i32::try_from(partition_count).unwrap_or(i32::MAX),
+            in_flight: FuturesUnordered::new(),
+            report: DeliveryReport::default(),
+        })
+    }
+
+    /// Number of partitions of the target topic.
+    pub fn partition_count(&self) -> i32 {
+        self.partition_count
+    }
+
+    fn tally(&mut self, result: Result<OwnedDeliveryResult, futures::channel::oneshot::Canceled>) {
+        let error = match result {
+            Ok(Ok(_)) => {
+                self.report.delivered += 1;
+                return;
+            }
+            Ok(Err((error, _message))) => error.to_string(),
+            Err(_) => "the producer shut down before the delivery was confirmed".to_owned(),
+        };
+        self.report.failed += 1;
+        self.report.first_error.get_or_insert(error);
+    }
+}
+
+impl RecordSink for KafkaSink {
+    async fn send(&mut self, record: OutgoingRecord) -> anyhow::Result<()> {
+        if let Some(partition) = record.partition {
+            if !(0..self.partition_count).contains(&partition) {
+                bail!(
+                    "the record belongs to partition {partition}, but topic `{}` has only {} \
+                     (pass `--partition key` to repartition by key)",
+                    self.topic,
+                    self.partition_count
+                );
+            }
+        }
+
+        while self.in_flight.len() >= MAX_IN_FLIGHT {
+            if let Some(result) = self.in_flight.next().await {
+                self.tally(result);
+            }
+        }
+
+        let mut headers = OwnedHeaders::new_with_capacity(record.headers.len());
+        for header in &record.headers {
+            headers = headers.insert(KafkaHeader {
+                key: &header.key,
+                value: header.value.as_deref(),
+            });
+        }
+        let mut message: FutureRecord<'_, [u8], [u8]> =
+            FutureRecord::to(&self.topic).headers(headers);
+        if let Some(key) = &record.key {
+            message = message.key(key);
+        }
+        if let Some(value) = &record.value {
+            message = message.payload(value);
+        }
+        if let Some(partition) = record.partition {
+            message = message.partition(partition);
+        }
+        if let Some(timestamp) = record.timestamp {
+            message = message.timestamp(timestamp);
+        }
+
+        loop {
+            match self.producer.send_result(message) {
+                Ok(delivery) => {
+                    self.in_flight.push(delivery);
+                    return Ok(());
+                }
+                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), returned)) => {
+                    message = returned;
+                    tokio::time::sleep(QUEUE_FULL_BACKOFF).await;
+                }
+                Err((error, _)) => {
+                    return Err(
+                        describe(&error).context(format!("producing to topic `{}`", self.topic))
+                    );
+                }
+            }
+        }
+    }
+
+    fn progress(&mut self) -> DeliveryReport {
+        while let Some(Some(result)) = self.in_flight.next().now_or_never() {
+            self.tally(result);
+        }
+        self.report.clone()
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<DeliveryReport> {
+        while let Some(result) = self.in_flight.next().await {
+            self.tally(result);
+        }
+        Ok(self.report.clone())
+    }
+}

@@ -64,8 +64,9 @@ pub fn epoch_millis(time: SystemTime) -> i64 {
 /// Formats epoch milliseconds as an RFC 3339 UTC timestamp.
 pub fn format_millis(millis: i64) -> String {
     match u64::try_from(millis) {
-        Ok(ms) => humantime::format_rfc3339_millis(UNIX_EPOCH + Duration::from_millis(ms))
-            .to_string(),
+        Ok(ms) => {
+            humantime::format_rfc3339_millis(UNIX_EPOCH + Duration::from_millis(ms)).to_string()
+        }
         Err(_) => format!("{millis}ms"),
     }
 }

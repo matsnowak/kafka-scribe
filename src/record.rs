@@ -177,7 +177,10 @@ fn encode_bytes(bytes: Option<&[u8]>) -> (Option<Cow<'_, str>>, Option<Encoding>
         None => (None, None),
         Some(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) => (Some(Cow::Borrowed(text)), None),
-            Err(_) => (Some(Cow::Owned(BASE64.encode(bytes))), Some(Encoding::Base64)),
+            Err(_) => (
+                Some(Cow::Owned(BASE64.encode(bytes))),
+                Some(Encoding::Base64),
+            ),
         },
     }
 }
@@ -258,7 +261,10 @@ mod tests {
             Record::from_json_line(&tombstone.to_json_line()).unwrap(),
             tombstone
         );
-        assert_eq!(Record::from_json_line(&empty.to_json_line()).unwrap(), empty);
+        assert_eq!(
+            Record::from_json_line(&empty.to_json_line()).unwrap(),
+            empty
+        );
     }
 
     #[test]

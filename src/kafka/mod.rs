@@ -1,1 +1,149 @@
-//! librdkafka adapters.
+//! librdkafka adapters: the only place that touches `rdkafka`.
+//!
+//! [`source::KafkaSource`] feeds the capture pipeline and [`sink::KafkaSink`]
+//! drains the replay pipeline. Both are built from [`ClientOptions`].
+
+pub mod sink;
+pub mod source;
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context;
+use rdkafka::config::RDKafkaLogLevel;
+use rdkafka::consumer::ConsumerContext;
+use rdkafka::error::KafkaError;
+use rdkafka::{ClientConfig, ClientContext};
+
+/// How to reach the cluster.
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    /// Comma-separated `host:port` bootstrap servers.
+    pub brokers: String,
+    /// Extra librdkafka properties, applied in order over kscribe's defaults.
+    pub properties: Vec<(String, String)>,
+    /// How long to wait for metadata and offset lookups.
+    pub timeout: Duration,
+}
+
+impl ClientOptions {
+    /// Builds a client configuration: bootstrap servers, then `defaults`, then
+    /// the user's properties, so the user always has the last word.
+    fn config(&self, defaults: &[(&str, &str)]) -> ClientConfig {
+        let mut config = ClientConfig::new();
+        config.set("bootstrap.servers", &self.brokers);
+        config.set("client.id", "kscribe");
+        for (name, value) in defaults {
+            config.set(*name, *value);
+        }
+        for (name, value) in &self.properties {
+            config.set(name, value);
+        }
+        config
+    }
+}
+
+/// Client callbacks that keep librdkafka from talking over kscribe.
+///
+/// Conditions that end a command are reported once, by the command itself.
+/// librdkafka's own log lines are kept for `-vv`, and its asynchronous error
+/// notices (a broker going away mid-capture, say) are shown as warnings.
+pub(crate) struct QuietContext;
+
+impl ClientContext for QuietContext {
+    fn log(&self, level: RDKafkaLogLevel, facility: &str, message: &str) {
+        tracing::debug!(target: "librdkafka", ?level, facility, "{message}");
+    }
+
+    fn error(&self, error: KafkaError, reason: &str) {
+        // Reaching the end of a partition is how a bounded capture finishes.
+        if matches!(error, KafkaError::PartitionEOF(_)) {
+            return;
+        }
+        tracing::warn!(target: "librdkafka", "{reason}");
+    }
+}
+
+impl ConsumerContext for QuietContext {}
+
+/// Describes a librdkafka error in one line.
+///
+/// `KafkaError` repeats its error code as its `source`, which reads twice when
+/// an error chain is printed, so the chain is cut here.
+pub(crate) fn describe(error: &KafkaError) -> anyhow::Error {
+    anyhow::anyhow!("{error}")
+}
+
+/// Reads librdkafka properties from a file of `name=value` lines.
+///
+/// Blank lines and lines starting with `#` are skipped. This is where
+/// credentials belong, rather than on the command line where other users of
+/// the machine can see them.
+pub fn load_properties_file(path: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading properties file {}", path.display()))?;
+    parse_properties(&text).with_context(|| format!("in properties file {}", path.display()))
+}
+
+fn parse_properties(text: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let mut properties = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            anyhow::bail!("line {}: expected `name=value`", index + 1);
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("line {}: expected `name=value`", index + 1);
+        }
+        properties.push((name.to_owned(), value.trim().to_owned()));
+    }
+    Ok(properties)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn properties_file_syntax() {
+        let parsed = parse_properties(
+            "# cluster access\n\
+             security.protocol = SASL_SSL\n\
+             \n\
+             sasl.password=p=ss word\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("security.protocol".to_owned(), "SASL_SSL".to_owned()),
+                ("sasl.password".to_owned(), "p=ss word".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn properties_file_errors_name_the_line() {
+        let err = parse_properties("a=b\nnot a property\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "{err}");
+        assert!(parse_properties("=value").is_err());
+    }
+
+    #[test]
+    fn user_properties_override_defaults() {
+        let options = ClientOptions {
+            brokers: "localhost:9092".into(),
+            properties: vec![("enable.idempotence".into(), "false".into())],
+            timeout: Duration::from_secs(1),
+        };
+        let config = options.config(&[("enable.idempotence", "true"), ("acks", "all")]);
+        assert_eq!(config.get("enable.idempotence"), Some("false"));
+        assert_eq!(config.get("acks"), Some("all"));
+        assert_eq!(config.get("bootstrap.servers"), Some("localhost:9092"));
+    }
+}

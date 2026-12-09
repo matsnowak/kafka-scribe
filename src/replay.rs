@@ -53,6 +53,30 @@ pub trait RecordSink {
     fn finish(&mut self) -> impl Future<Output = anyhow::Result<DeliveryReport>>;
 }
 
+/// A sink that accepts every record and sends nothing, for `--dry-run`.
+#[derive(Debug, Default)]
+pub struct DryRunSink {
+    accepted: u64,
+}
+
+impl RecordSink for DryRunSink {
+    async fn send(&mut self, _record: OutgoingRecord) -> anyhow::Result<()> {
+        self.accepted += 1;
+        Ok(())
+    }
+
+    fn progress(&mut self) -> DeliveryReport {
+        DeliveryReport {
+            delivered: self.accepted,
+            ..DeliveryReport::default()
+        }
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<DeliveryReport> {
+        Ok(self.progress())
+    }
+}
+
 /// How fast records are sent.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pace {
@@ -366,7 +390,10 @@ mod tests {
         assert_eq!(record.timestamp, None);
         assert_eq!(
             record.headers,
-            vec![Header::text("trace", "abc"), Header::text("replayed", "true")]
+            vec![
+                Header::text("trace", "abc"),
+                Header::text("replayed", "true")
+            ]
         );
     }
 
@@ -396,13 +423,21 @@ mod tests {
     async fn a_bad_line_is_reported_by_number_after_flushing_earlier_records() {
         let mut sink = MemorySink::default();
         let lines = [line(0, 0, 1), "{not json".to_owned(), line(0, 2, 3)];
-        let err = replay(input(&lines), &mut sink, &ReplayOptions::default(), pending())
-            .await
-            .unwrap_err();
+        let err = replay(
+            input(&lines),
+            &mut sink,
+            &ReplayOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap_err();
 
         assert!(err.to_string().contains("line 2"), "{err}");
         assert_eq!(sink.sent.len(), 1);
-        assert!(sink.finished, "queued records must be flushed before failing");
+        assert!(
+            sink.finished,
+            "queued records must be flushed before failing"
+        );
     }
 
     #[tokio::test]
@@ -412,9 +447,14 @@ mod tests {
             ..MemorySink::default()
         };
         let lines: Vec<_> = (0..10).map(|i| line(0, i, i)).collect();
-        let summary = replay(input(&lines), &mut sink, &ReplayOptions::default(), pending())
-            .await
-            .unwrap();
+        let summary = replay(
+            input(&lines),
+            &mut sink,
+            &ReplayOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(summary.end, ReplayEnd::DeliveryFailed);
         assert_eq!(summary.sent, 2);

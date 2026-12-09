@@ -306,9 +306,14 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        let err = capture(&mut Failing, &mut out, &CaptureOptions::default(), pending())
-            .await
-            .unwrap_err();
+        let err = capture(
+            &mut Failing,
+            &mut out,
+            &CaptureOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("broker went away"));
     }
 }
