@@ -67,5 +67,7 @@ three `.sha256` files.
   librdkafka needs). After a dry run, download the artifact and run
   `kscribe --version` in old containers (`debian:11`, `ubuntu:20.04`,
   `almalinux:8`, `alpine:3`); `file kscribe` should say statically linked.
+- For 0.1.0 the `Cargo.toml` version already matched, so the release pull
+  request changed `CHANGELOG.md` only. Check before editing `Cargo.toml`.
 - The release workflow has only been validated by a dry run so far. On the
   first real tag, read the whole run log and record here whatever needed fixing.

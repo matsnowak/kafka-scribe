@@ -7,17 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
+First release. The prototype that lived in this repository was replaced by a
+small tool built around one idea: record Kafka traffic to plain files and
+replay it exactly.
+
 ### Added
 
-- `kscribe capture`: record Kafka messages to JSON Lines files.
-- `kscribe replay`: send captured messages to any topic or cluster, preserving
-  key, value, headers, partition and timestamp.
-- `kscribe stats`: summarize a capture offline.
-- `kscribe completions <shell>`: generate shell completions.
-- Lossless JSONL capture format v1.
-- Prebuilt binaries for Linux (static musl: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl) and macOS (aarch64-apple-darwin).
+- `kscribe capture`: record a topic to JSON Lines. It assigns partitions
+  itself, never joins a consumer group and never commits. A capture is bounded
+  by the end of the topic when it starts; `--follow` tails instead. Start and
+  stop with `--from` / `--until` (ends, RFC 3339 times, epoch milliseconds,
+  ages such as `15m`), limit with `--count` and `--partitions`, filter with
+  `--key-regex`, `--value-regex` and `--header`.
+- `kscribe replay`: send a capture to a topic with the recorded partition and
+  timestamp, through an idempotent producer. `--speed` and `--rate` pace the
+  stream, `--partition key` and `--timestamps now` relax fidelity,
+  `--add-header` tags records, `--dry-run` validates a file without a broker.
+  The target topic is never created implicitly.
+- `kscribe stats`: summarize a capture offline, as text or JSON: offset ranges
+  and gaps per partition, time range, key cardinality and top keys, value
+  sizes, tombstones, header usage.
+- `kscribe completions <shell>` for bash, zsh, fish, PowerShell and elvish.
+- Capture format v1 ([specification](docs/format.md)): one JSON object per
+  message; keys, values and header values are kept byte for byte (UTF-8 as
+  text, anything else as base64 with an explicit marker); headers keep their
+  order and duplicates.
+- Connection settings through `-b` / `KSCRIBE_BROKERS`, any librdkafka
+  property with `-X name=value`, and a properties file with `-F` for
+  credentials. TLS and SASL PLAIN, SCRAM and OAUTHBEARER are built in.
+- Prebuilt binaries: static musl builds for Linux (`x86_64`, `aarch64`) and a
+  macOS build for Apple silicon, each with a SHA-256 checksum.
 
 ### Removed
 
-- Pre-rewrite prototype code: directory-per-message storage, the `store`
-  command name and unimplemented flags.
+- The prototype: the `store` command, directory-per-message storage, and the
+  flags that were parsed but not implemented.
+
+### Known limits
+
+See [Limits worth knowing](README.md#limits-worth-knowing) in the README:
+header keys must be UTF-8, a timestamp of 0 cannot be replayed, capture reads
+committed data only, and capture under topic-only ACLs is not tested yet.
+
+[Unreleased]: https://github.com/matsnowak/kafka-scribe/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/matsnowak/kafka-scribe/releases/tag/v0.1.0
