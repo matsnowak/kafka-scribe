@@ -64,6 +64,7 @@ is where scripts start to appear. kscribe is that script, written once:
 
 Prebuilt binaries for Linux (x86_64, aarch64) and macOS (Apple silicon) are
 attached to each [release](https://github.com/matsnowak/kafka-scribe/releases).
+The Linux binaries are static (musl) and run on any distribution.
 
 From source, with a Rust toolchain, cmake, a C/C++ compiler, perl and make:
 

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kscribe stats`: summarize a capture offline.
 - `kscribe completions <shell>`: generate shell completions.
 - Lossless JSONL capture format v1.
-- Prebuilt binaries for Linux (x86_64, aarch64) and macOS (arm64).
+- Prebuilt binaries for Linux (static musl: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl) and macOS (aarch64-apple-darwin).
 
 ### Removed
 

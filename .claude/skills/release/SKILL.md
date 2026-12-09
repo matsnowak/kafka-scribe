@@ -60,5 +60,12 @@ three `.sha256` files.
 
 ## Lessons
 
+- A dry run that builds is not proof that the binary runs. The first Linux build
+  used the glibc target on `ubuntu-latest` and needed `GLIBC_2.38`, so it failed
+  on Ubuntu 22.04, Debian 12 and RHEL 8/9. The workflow now ships static musl
+  binaries (`setup-cross-toolchain-action` supplies musl gcc and g++, which
+  librdkafka needs). After a dry run, download the artifact and run
+  `kscribe --version` in old containers (`debian:11`, `ubuntu:20.04`,
+  `almalinux:8`, `alpine:3`); `file kscribe` should say statically linked.
 - The release workflow has only been validated by a dry run so far. On the
   first real tag, read the whole run log and record here whatever needed fixing.
