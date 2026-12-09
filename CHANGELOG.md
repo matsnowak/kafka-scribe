@@ -7,13 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- `replay` into a topic the principal cannot write to now reports the cause
-  ("Cluster authorization failed") instead of "Purged in queue".
-- `capture` no longer prints a warning about a refused consumer group lookup
-  when the principal has topic permissions only; the capture was never affected.
-
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a
@@ -44,6 +37,10 @@ replay it exactly.
 - Connection settings through `-b` / `KSCRIBE_BROKERS`, any librdkafka
   property with `-X name=value`, and a properties file with `-F` for
   credentials. TLS and SASL PLAIN, SCRAM and OAUTHBEARER are built in.
+- Checked against a broker with SASL and ACLs: `capture` needs Describe and
+  Read on the topic and no group or cluster permission; `replay` needs Describe
+  and Write on the target topic. Connection failures name their cause (a
+  refused connection, a rejected password, a missing permission).
 - Prebuilt binaries: static musl builds for Linux (`x86_64`, `aarch64`) and a
   macOS build for Apple silicon, each with a SHA-256 checksum.
 
@@ -55,8 +52,9 @@ replay it exactly.
 ### Known limits
 
 See [Limits worth knowing](README.md#limits-worth-knowing) in the README:
-header keys must be UTF-8, a timestamp of 0 cannot be replayed, capture reads
-committed data only, and capture under topic-only ACLs is not tested yet.
+header keys must be UTF-8, a timestamp of 0 cannot be replayed, and capture
+reads committed data only. SASL is exercised end to end with PLAIN; SCRAM,
+OAUTHBEARER and TLS rely on librdkafka and are not covered by the test suite.
 
 [Unreleased]: https://github.com/matsnowak/kafka-scribe/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/matsnowak/kafka-scribe/releases/tag/v0.1.0

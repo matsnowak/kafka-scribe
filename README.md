@@ -181,7 +181,8 @@ kscribe capture orders -b broker:9093 -F prod.properties -o orders.jsonl
 ```
 
 TLS and SASL PLAIN, SCRAM and OAUTHBEARER are built in. Kerberos (GSSAPI) is
-not.
+not. The test suite exercises SASL/PLAIN with ACLs end to end; the other
+mechanisms and TLS rely on librdkafka.
 
 ACLs: `capture` needs Describe and Read on the topic; `replay` needs Describe
 and Write on the target topic. Neither needs a group or cluster permission.
