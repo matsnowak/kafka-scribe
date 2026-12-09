@@ -307,6 +307,62 @@ mod tests {
         assert_eq!(summary.written, 0);
     }
 
+    /// Accepts every write, but its flush finds the reader gone.
+    struct FlushFails;
+
+    impl AsyncWrite for FlushFails {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipe_that_closes_during_the_final_flush_ends_the_capture_cleanly() {
+        let mut source = VecSource(records(3));
+        let summary = capture(
+            &mut source,
+            &mut FlushFails,
+            &CaptureOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.end, CaptureEnd::OutputClosed);
+        assert_eq!(summary.written, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pipe_that_closes_during_the_periodic_flush_ends_a_followed_capture() {
+        // The source never ends, so only the timed flush can notice the pipe.
+        let mut source = EndlessSource(records(2));
+        let summary = capture(
+            &mut source,
+            &mut FlushFails,
+            &CaptureOptions::default(),
+            pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.end, CaptureEnd::OutputClosed);
+        assert_eq!(summary.written, 2);
+    }
+
     #[tokio::test]
     async fn records_read_before_a_source_error_reach_the_output() {
         struct FailsAfter(VecDeque<Record>);

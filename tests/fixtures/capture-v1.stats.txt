@@ -1,0 +1,26 @@
+messages    14
+time range  2026-12-09T14:00:00.000Z .. 2026-12-09T14:00:06.000Z (6s)
+keys        8 distinct, 1 null
+values      166 B total, 0 B min, 13 B mean, 54 B max; 1 tombstones, 1 binary
+
+topic   partition  messages  offsets   gaps
+audit   0          2         100..101  0
+audit   1          1         0..0      0
+orders  0          3         0..2      0
+orders  1          4         10..15    2
+orders  2          4         0..3      0
+
+top keys
+  customer-7  3
+  customer-8  2
+  customer-9  2
+  user-1      2
+              1
+
+headers
+  blob      1
+  empty     1
+  ip        1
+  lang      1
+  tag       1
+  trace-id  1
