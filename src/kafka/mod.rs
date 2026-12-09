@@ -3,6 +3,7 @@
 //! [`source::KafkaSource`] feeds the capture pipeline and [`sink::KafkaSink`]
 //! drains the replay pipeline. Both are built from [`ClientOptions`].
 
+pub mod bounds;
 pub mod sink;
 pub mod source;
 

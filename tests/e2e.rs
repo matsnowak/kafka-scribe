@@ -767,6 +767,70 @@ async fn capturing_an_empty_topic_succeeds_with_empty_output() {
     assert_eq!(to_stdout.stdout, "");
 }
 
+/// Sends `values` to partition 0 inside one transaction, then commits or
+/// aborts it. Either way the transaction ends with a marker that takes up an
+/// offset of its own.
+fn produce_in_transaction(topic: &str, values: &[&str], commit: bool) {
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+
+    let producer: BaseProducer = client_config()
+        .set("transactional.id", topic_name("txn"))
+        .create()
+        .unwrap();
+    let wait = Duration::from_secs(30);
+    producer.init_transactions(wait).unwrap();
+    producer.begin_transaction().unwrap();
+    for value in values {
+        producer
+            .send(
+                BaseRecord::<str, str>::to(topic)
+                    .partition(0)
+                    .key("k")
+                    .payload(value),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap();
+    }
+    if commit {
+        producer.commit_transaction(wait).unwrap();
+    } else {
+        producer.abort_transaction(wait).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn transaction_markers_and_aborted_records_are_not_reported_as_missing() {
+    let dir = TempDir::new().unwrap();
+
+    // Ends with a commit marker; an aborted transaction sits in the middle.
+    let committed_last = new_topic("txn-commit", 1).await;
+    produce_in_transaction(&committed_last, &["a", "b", "c"], true);
+    produce_in_transaction(&committed_last, &["x", "y"], false);
+    produce_in_transaction(&committed_last, &["d"], true);
+    // Ends with aborted records and their marker.
+    let aborted_last = new_topic("txn-abort", 1).await;
+    produce_in_transaction(&aborted_last, &["a", "b"], true);
+    produce_in_transaction(&aborted_last, &["x", "y", "z"], false);
+
+    for (topic, expected) in [
+        (&committed_last, vec!["a", "b", "c", "d"]),
+        (&aborted_last, vec!["a", "b"]),
+    ] {
+        let file = dir.path().join(format!("{topic}.jsonl"));
+        let outcome = run(&["capture", topic, "-o", path_str(&file)]);
+        outcome.assert_success();
+        assert_eq!(values(&read_capture(&file)), expected);
+        // Every offset up to the end was read or skipped on purpose, so the
+        // warning about a partition that ended early must not appear.
+        assert!(
+            !outcome.stderr.contains("ended at offset"),
+            "{}",
+            outcome.stderr
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7-8. Output handling
 // ---------------------------------------------------------------------------
