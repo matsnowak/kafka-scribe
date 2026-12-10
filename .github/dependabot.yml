@@ -15,3 +15,8 @@ updates:
       interval: weekly
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      # The tag of this action is the Rust version to install. The MSRV job
+      # pins it to the minimum supported version on purpose, and `@stable`
+      # needs no updates.
+      - dependency-name: dtolnay/rust-toolchain
