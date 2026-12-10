@@ -138,9 +138,21 @@ fn committed_offset(group: &str, topic: &str) -> Option<i64> {
     let consumer: BaseConsumer = client_config().set("group.id", group).create().unwrap();
     let mut partitions = rdkafka::TopicPartitionList::new();
     partitions.add_partition(topic, 0);
-    let committed = consumer
-        .committed_offsets(partitions, Duration::from_secs(10))
-        .unwrap();
+    // Like `group_names`: a broker that just started answers "not
+    // coordinator" or "coordinator load in progress" for a few seconds.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let committed = loop {
+        match consumer.committed_offsets(partitions.clone(), Duration::from_secs(10)) {
+            Ok(committed) => break committed,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "committed offsets of {group}: {error}"
+                );
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    };
     match committed.find_partition(topic, 0).unwrap().offset() {
         rdkafka::Offset::Offset(offset) => Some(offset),
         _ => None,
