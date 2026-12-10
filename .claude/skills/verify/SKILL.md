@@ -147,3 +147,8 @@ verbatim for failures.
   which did not show a group that only holds committed offsets. Check the
   effect itself (the committed offset, the topic a few seconds later), and
   run the test once against code that breaks the promise.
+- Run the e2e suite at least once against a broker that has just started.
+  Every helper that talks to a group coordinator (listing groups, reading
+  committed offsets) fails for the first seconds with `NotCoordinator` or
+  `CoordinatorLoadInProgress` and must retry; a warmed-up broker hides that.
+
