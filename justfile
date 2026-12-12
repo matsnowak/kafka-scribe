@@ -13,6 +13,10 @@ check:
 fmt:
     cargo fmt --all
 
+# Run the checks of `check` before every commit in this clone
+hooks:
+    git config core.hooksPath .githooks
+
 # Check dependencies for advisories, license and source policy
 deny:
     cargo deny check

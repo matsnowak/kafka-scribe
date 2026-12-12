@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs the checks of `just check` before a commit that touches code.
+# Opt in once per clone: `just hooks` (git config core.hooksPath .githooks).
+set -euo pipefail
+
+if ! git diff --cached --name-only --diff-filter=ACMR |
+    grep -Eq '\.rs$|^Cargo\.(toml|lock)$|^deny\.toml$|^\.githooks/'; then
+    exit 0
+fi
+
+# The checks read the working tree, so it has to be what is being committed.
+if ! git diff --quiet; then
+    echo "pre-commit: unstaged changes present; stage or stash them first" >&2
+    exit 1
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
