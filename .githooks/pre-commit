@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Runs the lint and test steps of CI's `check` job before a commit that
+# touches code or test inputs. Opt in once per clone: `just hooks`.
+set -euo pipefail
+
+# Sources, manifests, everything under tests/ (golden files are test inputs)
+# and the hook itself.
+relevant='\.rs$|^Cargo\.(toml|lock)$|^tests/|^\.githooks/'
+
+# --no-renames lists both names of a rename; deletions are listed too.
+staged=$(git diff --cached --name-only --no-renames)
+if ! grep -Eq "$relevant" <<<"$staged"; then
+    exit 0
+fi
+
+# The checks read the working tree, so for these paths it has to be exactly
+# what is being committed: nothing unstaged, nothing untracked.
+stray=$({
+    git diff --name-only --no-renames
+    git ls-files --others --exclude-standard
+} | grep -E "$relevant" || true)
+if [ -n "$stray" ]; then
+    {
+        echo "pre-commit: stage, stash or remove these first; the checks would read them:"
+        echo "$stray" | sed 's/^/  /'
+    } >&2
+    exit 1
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked

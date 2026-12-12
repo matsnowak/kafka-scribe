@@ -20,6 +20,7 @@ just kafka-up     # single-node Kafka on localhost:19092 (docker compose)
 just e2e          # end-to-end tests against that broker
 just kafka-secured-up && just e2e-secured   # SASL + ACL broker on localhost:19093
 just deny         # cargo-deny: advisories, licenses, sources
+just hooks        # once per clone: fmt, clippy, tests and docs before a commit that touches code
 just demo         # fills a topic, captures, summarizes, replays
 ```
 
@@ -64,5 +65,9 @@ toolchain, perl, make) and takes a few minutes.
 - Conventional Commits. One topic per pull request.
 - Before opening a pull request run the `verify` skill (`.claude/skills/verify`).
 - To cut a release follow the `release` skill (`.claude/skills/release`).
+- To take an issue from the tracker to a reviewed local branch, the maintainer
+  runs `/next-task <issue>` (`.claude/skills/next-task`).
+- `just hooks` turns on the pre-commit hook in `.githooks/`; never bypass it
+  with `--no-verify`.
 - After each run of a skill, if a step was wrong, missing or wasteful, fix the
   skill in the same pull request and add a line to its "Lessons" section.

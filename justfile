@@ -13,6 +13,11 @@ check:
 fmt:
     cargo fmt --all
 
+# Run CI's lint and test steps before commits that touch code (this clone only;
+# replaces a global core.hooksPath here)
+hooks:
+    git config core.hooksPath .githooks
+
 # Check dependencies for advisories, license and source policy
 deny:
     cargo deny check

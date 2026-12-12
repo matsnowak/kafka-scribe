@@ -22,6 +22,7 @@ Windows is not supported at the moment.
 | `just e2e`       | Runs the ignored end-to-end tests against that broker           |
 | `just kafka-secured-up` | Starts a second Kafka with SASL and ACLs (`localhost:19093`) |
 | `just e2e-secured` | Runs the end-to-end tests that need the secured broker        |
+| `just hooks`     | Optional, once per clone: run CI's lint and test steps before a commit that touches code |
 
 CI enforces the same lint gate:
 
