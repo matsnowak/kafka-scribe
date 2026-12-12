@@ -13,7 +13,8 @@ check:
 fmt:
     cargo fmt --all
 
-# Run the checks of `check` before every commit in this clone
+# Run CI's lint and test steps before commits that touch code (this clone only;
+# replaces a global core.hooksPath here)
 hooks:
     git config core.hooksPath .githooks
 

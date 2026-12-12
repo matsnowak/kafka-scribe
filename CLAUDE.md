@@ -20,7 +20,7 @@ just kafka-up     # single-node Kafka on localhost:19092 (docker compose)
 just e2e          # end-to-end tests against that broker
 just kafka-secured-up && just e2e-secured   # SASL + ACL broker on localhost:19093
 just deny         # cargo-deny: advisories, licenses, sources
-just hooks        # once per clone: run fmt, clippy and unit tests before each commit
+just hooks        # once per clone: fmt, clippy, tests and docs before a commit that touches code
 just demo         # fills a topic, captures, summarizes, replays
 ```
 
