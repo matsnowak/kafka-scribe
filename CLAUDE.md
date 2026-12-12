@@ -66,7 +66,9 @@ toolchain, perl, make) and takes a few minutes.
 - Before opening a pull request run the `verify` skill (`.claude/skills/verify`).
 - To cut a release follow the `release` skill (`.claude/skills/release`).
 - To take an issue from the tracker to a reviewed local branch, the maintainer
-  runs `/next-task <issue>` (`.claude/skills/next-task`).
+  runs `/next-task <issue>` (`.claude/skills/next-task`). It delegates planning,
+  test-first, review and debugging to the compound-engineering and superpowers
+  plugins when the session has them, and works without them.
 - `just hooks` turns on the pre-commit hook in `.githooks/`; never bypass it
   with `--no-verify`.
 - After each run of a skill, if a step was wrong, missing or wasteful, fix the
