@@ -63,9 +63,7 @@ library, not from the encoding:
   naming the topic, partition and offset. A NUL byte inside a header key ends
   the key there.
 - **Timestamp 0.** A record with `"timestamp": 0` is replayed with the current
-  time, because the client library treats 0 as "not set". For the same reason
-  `--speed` does not pace by it: such a record is sent without waiting, and the
-  timeline starts at the first record that has a real timestamp.
+  time, because the client library treats 0 as "not set".
 - **Offsets are informational.** They record where a message was read from.
   Replay does not and cannot reproduce them.
 

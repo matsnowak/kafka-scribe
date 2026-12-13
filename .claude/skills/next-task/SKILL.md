@@ -225,11 +225,12 @@ commits; which steps were delegated and which fell back. End with one question o
   test binaries behind, and a second `target/` can fill the disk. Check
   hypotheses on a branch in this checkout instead of in a copy.
 - `git switch -c <branch> origin/master` makes the new branch track
-  `origin/master`, so a later bare `git push` or `git pull` talks to master.
-  Step 0.4 passes `--no-track`.
+  `origin/master`: `git status` compares against master and a bare `git pull`
+  merges master into the branch (and a bare `git push` targets master under
+  `push.default=upstream`). Step 0.4 passes `--no-track`.
 - A test under `start_paused` whose code waits days of virtual time does not
   fail, it spins: `replay` checks for failed deliveries every 100 ms, so a
   365-day wait is hundreds of millions of loop turns and minutes of CPU. Wrap
   the call in `tokio::time::timeout` so the red run fails in milliseconds
-  (issue 51). Clippy denies `expect()` in tests too: assert on `is_ok()` and
-  then `unwrap()`.
+  (issue 51). Clippy denies `expect()` in the unit-test modules inside `src/`
+  (the files in `tests/` allow it): assert on `is_ok()` and then `unwrap()`.

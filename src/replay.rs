@@ -92,7 +92,7 @@ pub enum Pace {
     Rate(f64),
     /// The original spacing between record timestamps, divided by this factor:
     /// `1.0` is real time, `10.0` is ten times faster. A record with no
-    /// timestamp, or a recorded 0 (which Kafka clients read as "not set"), is
+    /// timestamp, or a recorded 0 (which librdkafka reads as "not set"), is
     /// sent without waiting.
     Speed(f64),
 }
@@ -689,9 +689,15 @@ mod tests {
             pace: Pace::Speed(10.0),
             ..ReplayOptions::default()
         };
-        // The zero goes out at once; the first real timestamp is the origin,
-        // and the record 10 s after it is due 1 s into the replay.
-        let lines = [line(0, 0, 0), line(0, 1, T), line(0, 2, T + 10_000)];
+        // The zeros go out at once; the first real timestamp is the origin,
+        // and the record 10 s after it is due 1 s into the replay. Two zeros,
+        // so that a fix which skips only the very first record fails here.
+        let lines = [
+            line(0, 0, 0),
+            line(0, 1, 0),
+            line(0, 2, T),
+            line(0, 3, T + 10_000),
+        ];
         // Bounded, so that a replay held for days fails here instead of
         // spinning through virtual time for minutes.
         let finished = tokio::time::timeout(
@@ -706,7 +712,7 @@ mod tests {
         finished.unwrap().unwrap();
 
         let at: Vec<_> = sink.sent.iter().map(|(t, _)| t.as_millis()).collect();
-        assert_eq!(at, vec![0, 0, 1_000]);
+        assert_eq!(at, vec![0, 0, 0, 1_000]);
     }
 
     /// A 0 after the origin is sent at once and moves nothing.
