@@ -1080,6 +1080,78 @@ async fn timestamps_now_replaces_recorded_timestamps_with_the_send_time() {
     }
 }
 
+fn now_ms() -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    i64::try_from(now).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn timestamps_shift_moves_the_capture_to_the_run_time_and_keeps_the_spacing() {
+    let target = new_topic("ts-shift", 3).await;
+    let dir = TempDir::new().unwrap();
+    // The first record in the file is the origin; the third is earlier than it.
+    let recorded = [
+        BASE_TS + 4_000,
+        BASE_TS + 5_000,
+        BASE_TS + 2_000,
+        BASE_TS + 9_000,
+        BASE_TS + 6_500,
+        BASE_TS + 7_000,
+    ];
+    let messages: Vec<Msg> = recorded
+        .iter()
+        .enumerate()
+        .map(|(i, timestamp)| {
+            Msg::text(
+                i32::try_from(i % 3).unwrap(),
+                *timestamp,
+                &format!("k{i}"),
+                &format!("v{i}"),
+            )
+        })
+        .collect();
+    let input = write_file(&dir, "in.jsonl", &capture_lines(&messages, "orig"));
+
+    let before = now_ms();
+    run(&[
+        "replay",
+        path_str(&input),
+        "-t",
+        &target,
+        "--timestamps",
+        "shift",
+    ])
+    .assert_success();
+    let after = now_ms();
+
+    let records = capture(&dir, &target, &[]);
+    assert_eq!(records.len(), 6);
+    let stamp = |key: &str| -> i64 {
+        records
+            .iter()
+            .find(|r| r.key.as_deref() == Some(key.as_bytes()))
+            .unwrap()
+            .timestamp
+            .unwrap()
+    };
+    let start = stamp("k0");
+    assert!(
+        (before..=after).contains(&start),
+        "the first stamp {start} is not the run time, between {before} and {after}"
+    );
+    for (i, timestamp) in recorded.iter().enumerate() {
+        assert_eq!(
+            stamp(&format!("k{i}")) - start,
+            timestamp - recorded[0],
+            "distance of record k{i} from the first"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Kafka: just e2e"]
 async fn add_header_appends_after_the_original_headers() {

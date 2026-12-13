@@ -128,7 +128,7 @@ kscribe replay orders.jsonl --topic orders --dry-run
 | ------ | ------- |
 | `-t, --topic TOPIC` | Destination. Required, and it must exist: kscribe never creates topics. |
 | `--partition original\|key` | `original` (default) sends each message to the partition it was recorded from. `key` partitions by key with murmur2, as a Java producer would. |
-| `--timestamps original\|now` | Keep the recorded timestamps (default) or use the time of sending. |
+| `--timestamps original\|now\|shift` | Keep the recorded timestamps (default), use the time of sending, or move the whole capture in time: the first message with a timestamp gets the time the replay starts and every later one keeps its recorded distance from it, whatever the sending speed. Add `--speed 1` to make the new timestamps follow the clock. |
 | `--speed FACTOR` | Keep the recorded spacing between messages, sped up by this factor. `1` is real time. |
 | `--rate N` | Send N messages per second. |
 | `--add-header NAME=VALUE` | Append a header to every message. Repeatable. |
@@ -229,14 +229,24 @@ and replayed unchanged, which is what a faithful replay needs.
   the capture with a warning that names the message. A NUL byte inside a
   header key cuts the key short. Header values have no such limit.
 - **A timestamp of exactly 0 cannot be replayed.** The client library reads 0
-  as "use the current time".
+  as "use the current time". `--timestamps shift` reads a recorded 0 as no
+  timestamp as well, so it never decides where the shifted capture starts.
 - **Transactions.** Capture reads committed data only, and "the end of the
   topic" is the last stable offset. While a transaction is open, records after
   its first offset are not captured. `-X isolation.level=read_uncommitted`
   reads past it.
 - **Old timestamps and retention.** Records replayed with timestamps older
   than the target topic's `retention.ms` can be deleted by the broker shortly
-  after they arrive. Use `--timestamps now` for such topics.
+  after they arrive. Use `--timestamps now` for such topics, or
+  `--timestamps shift` to keep the spacing between messages. `shift` stamps
+  messages up to the length of the capture ahead of the clock unless you also
+  pass `--speed 1`, so they outlive `retention.ms` by that margin. A broker may
+  also refuse stamps that far ahead: Kafka 4.x allows one hour by default
+  (`message.timestamp.after.max.ms`, unbounded in 3.9), and a replay that hits
+  the bound stops with `Invalid timestamp`; the batch holding the refused
+  message is refused whole. Pass `--speed 1`, use `--timestamps now`, or raise
+  the topic's setting. Every `shift` run starts a new timeline, so replaying
+  one file twice stamps the copies differently.
 - **A failed delivery stops the replay.** A record the broker refuses is not
   followed by later ones on its partition. A record that times out can be:
   records queued behind it may already be on their way when the timeout is

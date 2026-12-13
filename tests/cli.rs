@@ -92,6 +92,46 @@ fn a_completed_dry_run_exits_0_and_writes_nothing_to_standard_output() {
 }
 
 #[test]
+fn replay_accepts_timestamps_shift() {
+    let dir = TempDir::new().unwrap();
+    let file = write_capture(dir.path(), "c.jsonl", &numbered_lines(3));
+    let output = run(&[
+        "replay",
+        &file,
+        "--dry-run",
+        "--topic",
+        "t",
+        "--timestamps",
+        "shift",
+    ]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(text(&output.stderr).contains("3 messages would be sent"));
+}
+
+#[test]
+fn an_unknown_timestamps_mode_exits_2_and_lists_shift_among_the_possible_values() {
+    let dir = TempDir::new().unwrap();
+    let file = write_capture(dir.path(), "c.jsonl", &numbered_lines(1));
+    let output = run(&[
+        "replay",
+        &file,
+        "--dry-run",
+        "--topic",
+        "t",
+        "--timestamps",
+        "bogus",
+    ]);
+
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(stderr.contains("bogus"), "{stderr}");
+    assert!(stderr.contains("shift"), "{stderr}");
+}
+
+#[test]
 fn an_unknown_flag_exits_2() {
     let output = run(&["stats", "--no-such-flag"]);
     assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
