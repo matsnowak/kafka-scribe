@@ -59,6 +59,9 @@ Thumbs.db
 *.tmp
 *.temp
 
+# Working plans written by /next-task (ce-plan); not part of the repository
+/docs/plans/
+
 # Local captures
 /stores/
 /*.jsonl
