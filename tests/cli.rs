@@ -111,6 +111,28 @@ fn replay_accepts_timestamps_shift() {
 }
 
 #[test]
+fn replay_help_says_shift_keeps_the_spacing_whatever_the_sending_speed() {
+    // Colour would put escape codes inside the possible-value names.
+    let output = command(&["replay", "--help"])
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    // The help wraps lines, so compare words rather than lines.
+    let help = text(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let shift_entry = help.split("shift:").nth(1).unwrap_or_default();
+    assert!(
+        shift_entry.contains("whatever the sending speed"),
+        "the entry for shift does not say it: {help}"
+    );
+}
+
+#[test]
 fn an_unknown_timestamps_mode_exits_2_and_lists_shift_among_the_possible_values() {
     let dir = TempDir::new().unwrap();
     let file = write_capture(dir.path(), "c.jsonl", &numbered_lines(1));

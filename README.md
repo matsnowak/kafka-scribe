@@ -128,7 +128,7 @@ kscribe replay orders.jsonl --topic orders --dry-run
 | ------ | ------- |
 | `-t, --topic TOPIC` | Destination. Required, and it must exist: kscribe never creates topics. |
 | `--partition original\|key` | `original` (default) sends each message to the partition it was recorded from. `key` partitions by key with murmur2, as a Java producer would. |
-| `--timestamps original\|now\|shift` | Keep the recorded timestamps (default), use the time of sending, or move the whole capture in time: the first message with a timestamp gets the time the replay starts and every later one keeps its recorded distance from it, whatever the sending speed. Add `--speed 1` to make the new timestamps follow the clock. |
+| `--timestamps original\|now\|shift` | Keep the recorded timestamps (default), use the time of sending, or move the whole capture in time: the first message in the file with a timestamp gets the time the replay starts and every later one keeps its recorded distance from it, whatever the sending speed, so a message recorded earlier than the first one is stamped before the start. Add `--speed 1` to make the new timestamps follow the clock. |
 | `--speed FACTOR` | Keep the recorded spacing between messages, sped up by this factor. `1` is real time. |
 | `--rate N` | Send N messages per second. |
 | `--add-header NAME=VALUE` | Append a header to every message. Repeatable. |

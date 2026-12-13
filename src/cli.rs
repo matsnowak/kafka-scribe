@@ -271,7 +271,7 @@ enum TimestampMode {
     Original,
     /// The time the message is sent
     Now,
-    /// The recorded timestamps, moved so the first is the time the replay starts and the rest keep their distance from it
+    /// The recorded timestamps, moved so the first message in the file that has one gets the time the replay starts and the rest keep their distance from it, whatever the sending speed
     Shift,
 }
 
