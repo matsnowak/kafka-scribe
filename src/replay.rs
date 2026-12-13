@@ -91,7 +91,9 @@ pub enum Pace {
     /// A fixed number of records per second.
     Rate(f64),
     /// The original spacing between record timestamps, divided by this factor:
-    /// `1.0` is real time, `10.0` is ten times faster.
+    /// `1.0` is real time, `10.0` is ten times faster. A record with no
+    /// timestamp, or a recorded 0 (which Kafka clients read as "not set"), is
+    /// sent without waiting.
     Speed(f64),
 }
 
@@ -359,7 +361,8 @@ fn outgoing(record: Record, options: &ReplayOptions) -> OutgoingRecord {
 struct Pacer {
     pace: Pace,
     started: Instant,
-    /// Timestamp of the first timestamped record, the origin of the timeline.
+    /// Timestamp of the first record that has a usable one (not missing, not
+    /// 0), the origin of the timeline.
     first_timestamp: Option<i64>,
 }
 
@@ -379,7 +382,11 @@ impl Pacer {
             Pace::Max => return,
             Pace::Rate(per_second) => index as f64 / per_second,
             Pace::Speed(factor) => {
-                let Some(timestamp) = timestamp else { return };
+                // A recorded 0 means "not set", so it is no point on the
+                // timeline: it is sent at once and never becomes the origin.
+                let Some(timestamp) = timestamp.filter(|&ms| ms != 0) else {
+                    return;
+                };
                 let first = *self.first_timestamp.get_or_insert(timestamp);
                 timestamp.saturating_sub(first).max(0) as f64 / 1000.0 / factor
             }
@@ -671,6 +678,62 @@ mod tests {
         assert_eq!(at, vec![0, 100, 100, 500]);
     }
 
+    /// A recorded 0 means "not set" (docs/format.md), so it is no point on the
+    /// timeline: as the first timestamp it must not become the origin, or the
+    /// next record would wait for its whole epoch value.
+    #[tokio::test(start_paused = true)]
+    async fn speed_does_not_anchor_the_timeline_on_a_recorded_zero() {
+        const T: i64 = 1_700_000_000_000;
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace: Pace::Speed(10.0),
+            ..ReplayOptions::default()
+        };
+        // The zero goes out at once; the first real timestamp is the origin,
+        // and the record 10 s after it is due 1 s into the replay.
+        let lines = [line(0, 0, 0), line(0, 1, T), line(0, 2, T + 10_000)];
+        // Bounded, so that a replay held for days fails here instead of
+        // spinning through virtual time for minutes.
+        let finished = tokio::time::timeout(
+            Duration::from_secs(5),
+            replay(input(&lines), &mut sink, &options, pending()),
+        )
+        .await;
+        assert!(
+            finished.is_ok(),
+            "a recorded 0 must not hold the next record back"
+        );
+        finished.unwrap().unwrap();
+
+        let at: Vec<_> = sink.sent.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, vec![0, 0, 1_000]);
+    }
+
+    /// A 0 after the origin is sent at once and moves nothing.
+    #[tokio::test(start_paused = true)]
+    async fn speed_sends_a_recorded_zero_after_the_origin_without_waiting() {
+        const T: i64 = 1_700_000_000_000;
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace: Pace::Speed(10.0),
+            ..ReplayOptions::default()
+        };
+        let lines = [line(0, 0, T), line(0, 1, 0), line(0, 2, T + 10_000)];
+        let finished = tokio::time::timeout(
+            Duration::from_secs(5),
+            replay(input(&lines), &mut sink, &options, pending()),
+        )
+        .await;
+        assert!(
+            finished.is_ok(),
+            "a recorded 0 must not hold the next record back"
+        );
+        finished.unwrap().unwrap();
+
+        let at: Vec<_> = sink.sent.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, vec![0, 0, 1_000]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn rate_spaces_records_evenly() {
         let mut sink = MemorySink::default();
@@ -713,7 +776,10 @@ mod tests {
                 pace,
                 ..ReplayOptions::default()
             };
-            let lines = [line(0, 0, 0), line(0, 1, i64::MAX)];
+            // The origin is 1, not 0: a recorded 0 is not a point on the
+            // timeline, so it could not be the origin the second record
+            // is measured from.
+            let lines = [line(0, 0, 1), line(0, 1, i64::MAX)];
             let shutdown = tokio::time::sleep(Duration::from_secs(60));
             let summary = replay(input(&lines), &mut sink, &options, shutdown)
                 .await
