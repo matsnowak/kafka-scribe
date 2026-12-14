@@ -92,6 +92,68 @@ fn a_completed_dry_run_exits_0_and_writes_nothing_to_standard_output() {
 }
 
 #[test]
+fn replay_accepts_timestamps_shift() {
+    let dir = TempDir::new().unwrap();
+    let file = write_capture(dir.path(), "c.jsonl", &numbered_lines(3));
+    let output = run(&[
+        "replay",
+        &file,
+        "--dry-run",
+        "--topic",
+        "t",
+        "--timestamps",
+        "shift",
+    ]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(text(&output.stderr).contains("3 messages would be sent"));
+}
+
+#[test]
+fn replay_help_says_shift_keeps_the_spacing_whatever_the_sending_speed() {
+    // Colour would put escape codes inside the possible-value names.
+    let output = command(&["replay", "--help"])
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    // The help wraps lines, so compare words rather than lines.
+    let help = text(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let shift_entry = help.split("shift:").nth(1).unwrap_or_default();
+    assert!(
+        shift_entry.contains("whatever the sending speed"),
+        "the entry for shift does not say it: {help}"
+    );
+}
+
+#[test]
+fn an_unknown_timestamps_mode_exits_2_and_lists_shift_among_the_possible_values() {
+    let dir = TempDir::new().unwrap();
+    let file = write_capture(dir.path(), "c.jsonl", &numbered_lines(1));
+    let output = run(&[
+        "replay",
+        &file,
+        "--dry-run",
+        "--topic",
+        "t",
+        "--timestamps",
+        "bogus",
+    ]);
+
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(stderr.contains("bogus"), "{stderr}");
+    assert!(stderr.contains("shift"), "{stderr}");
+}
+
+#[test]
 fn an_unknown_flag_exits_2() {
     let output = run(&["stats", "--no-such-flag"]);
     assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
