@@ -229,8 +229,10 @@ and replayed unchanged, which is what a faithful replay needs.
   the capture with a warning that names the message. A NUL byte inside a
   header key cuts the key short. Header values have no such limit.
 - **A timestamp of exactly 0 cannot be replayed.** The client library reads 0
-  as "use the current time". `--timestamps shift` reads a recorded 0 as no
-  timestamp as well, so it never decides where the shifted capture starts.
+  as "use the current time". `--timestamps shift` and `--speed` read a recorded
+  0 as no timestamp as well: `shift` never lets it decide where the shifted
+  capture starts, and `--speed` sends it without waiting and never starts the
+  timeline from it.
 - **Transactions.** Capture reads committed data only, and "the end of the
   topic" is the last stable offset. While a transaction is open, records after
   its first offset are not captured. `-X isolation.level=read_uncommitted`

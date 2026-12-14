@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one. A broker that bounds timestamps ahead of its clock refuses a fast replay
   of a long capture; see [Limits worth knowing](README.md#limits-worth-knowing).
 
+### Fixed
+
+- `kscribe replay --speed` no longer stalls when the first record that has a
+  timestamp is stamped 0. A recorded 0 means "not set", so it is now sent
+  without waiting and the timeline starts at the first real timestamp. Before,
+  the next record waited for its whole epoch value divided by the speed, up to
+  365 days (#51).
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a
