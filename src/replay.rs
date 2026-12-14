@@ -1088,6 +1088,40 @@ mod tests {
         assert_eq!(stamps, vec![None, Some(start), None, Some(start + 1_000)]);
     }
 
+    /// `--speed` and `--timestamps shift` read a recorded 0 the same way, so
+    /// together they start the pacing and the stamps at the same record: the
+    /// first one with a real timestamp.
+    #[tokio::test(start_paused = true)]
+    async fn speed_and_shift_start_at_the_first_real_timestamp_when_a_zero_comes_first() {
+        const T: i64 = 1_700_000_000_000;
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace: Pace::Speed(10.0),
+            timestamps: Timestamps::Shift,
+            ..ReplayOptions::default()
+        };
+        let lines = [line(0, 0, 0), line(0, 1, T), line(0, 2, T + 10_000)];
+        let before = now_ms();
+        let finished = tokio::time::timeout(
+            Duration::from_secs(5),
+            replay(input(&lines), &mut sink, &options, pending()),
+        )
+        .await;
+        assert!(
+            finished.is_ok(),
+            "a recorded 0 must not hold the next record back"
+        );
+        finished.unwrap().unwrap();
+        let after = now_ms();
+
+        let at: Vec<_> = sink.sent.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, vec![0, 0, 1_000]);
+        let stamps: Vec<_> = sink.sent.iter().map(|(_, r)| r.timestamp).collect();
+        let start = stamps[1].unwrap();
+        assert_started_between(start, before, after);
+        assert_eq!(stamps, vec![None, Some(start), Some(start + 10_000)]);
+    }
+
     #[test]
     fn time_shift_adds_the_distance_from_the_first_usable_timestamp_to_the_origin() {
         let mut shift = TimeShift::new(1_000_000);
