@@ -6,12 +6,13 @@
 //! [`crate::kafka::sink`].
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::time::Instant;
 
+use crate::position::epoch_millis;
 use crate::record::{Header, Record};
 
 /// A record on its way to a topic.
@@ -115,6 +116,41 @@ pub enum Timestamps {
     Original,
     /// The time of sending.
     Now,
+    /// The recorded timestamps moved in time: the first record that has one is
+    /// stamped with the time the replay starts, and every later record keeps
+    /// its recorded distance from that first one. The distance holds whatever
+    /// the sending speed, so a fast replay is stamped ahead of the clock. A
+    /// recorded 0, which Kafka clients read as "not set", counts as none.
+    Shift,
+}
+
+/// Works out the timestamp of each record for [`Timestamps::Shift`].
+struct TimeShift {
+    /// Milliseconds since the Unix epoch when the replay started.
+    origin_ms: i64,
+    /// The recorded timestamp of the first record that had a usable one.
+    first: Option<i64>,
+}
+
+impl TimeShift {
+    fn new(origin_ms: i64) -> Self {
+        Self {
+            origin_ms,
+            first: None,
+        }
+    }
+
+    /// The timestamp to send for a record recorded with `recorded`. Records
+    /// without one, and records recorded with 0, are sent without one and are
+    /// never the first. Sums saturate, so no input panics or wraps.
+    fn stamp(&mut self, recorded: Option<i64>) -> Option<i64> {
+        let recorded = recorded.filter(|&ms| ms != 0)?;
+        let first = *self.first.get_or_insert(recorded);
+        Some(
+            self.origin_ms
+                .saturating_add(recorded.saturating_sub(first)),
+        )
+    }
 }
 
 /// How to replay a capture.
@@ -194,6 +230,7 @@ where
     S: RecordSink,
 {
     let started = Instant::now();
+    let mut shift = TimeShift::new(epoch_millis(SystemTime::now()));
     let mut lines = input.lines();
     let mut line_number = 0u64;
     let mut sent = 0u64;
@@ -246,7 +283,7 @@ where
             tokio::select! {
                 biased;
                 () = &mut shutdown => return Ok(ReplayEnd::Interrupted),
-                queued = sink.send(outgoing(record, options)) => queued
+                queued = sink.send(outgoing(record, options, &mut shift)) => queued
                     .with_context(|| format!("sending the record on line {line_number}"))?,
             }
             sent += 1;
@@ -339,7 +376,7 @@ async fn due_or_failed<S: RecordSink>(
     }
 }
 
-fn outgoing(record: Record, options: &ReplayOptions) -> OutgoingRecord {
+fn outgoing(record: Record, options: &ReplayOptions, shift: &mut TimeShift) -> OutgoingRecord {
     let mut headers = record.headers;
     headers.extend(options.add_headers.iter().cloned());
     OutgoingRecord {
@@ -350,6 +387,7 @@ fn outgoing(record: Record, options: &ReplayOptions) -> OutgoingRecord {
         timestamp: match options.timestamps {
             Timestamps::Original => record.timestamp,
             Timestamps::Now => None,
+            Timestamps::Shift => shift.stamp(record.timestamp),
         },
         key: record.key,
         value: record.value,
@@ -925,5 +963,159 @@ mod tests {
         assert!(sink.aborted);
         assert_eq!(summary.end, ReplayEnd::Interrupted);
         assert_eq!(summary.report.failed, 3);
+    }
+
+    // -- --timestamps shift -----------------------------------------------------
+
+    fn now_ms() -> i64 {
+        crate::position::epoch_millis(std::time::SystemTime::now())
+    }
+
+    /// A capture line whose record has no timestamp at all.
+    fn line_without_timestamp(offset: i64) -> String {
+        Record {
+            value: Some(format!("v{offset}").into_bytes()),
+            ..Record::default()
+        }
+        .to_json_line()
+    }
+
+    /// Replays `lines` with `--timestamps shift` and returns the stamps that
+    /// were sent, with the wall clock read just before and just after.
+    async fn shifted(lines: &[String], pace: Pace) -> (Vec<Option<i64>>, i64, i64) {
+        let mut sink = MemorySink::default();
+        let options = ReplayOptions {
+            pace,
+            timestamps: Timestamps::Shift,
+            ..ReplayOptions::default()
+        };
+        let before = now_ms();
+        replay(input(lines), &mut sink, &options, pending())
+            .await
+            .unwrap();
+        let after = now_ms();
+        let stamps = sink
+            .sent
+            .iter()
+            .map(|(_, record)| record.timestamp)
+            .collect();
+        (stamps, before, after)
+    }
+
+    fn assert_started_between(start: i64, before: i64, after: i64) {
+        assert!(
+            (before..=after).contains(&start),
+            "the first stamp {start} is not the wall clock at the start, between {before} and {after}"
+        );
+    }
+
+    /// 10_000 first, then 1 s, 5 s after it, and one record that is earlier
+    /// than the first (the shape of `speed_keeps_the_original_spacing_scaled`).
+    fn spaced_lines() -> [String; 4] {
+        [
+            line(0, 0, 10_000),
+            line(0, 1, 11_000),
+            line(1, 0, 9_000),
+            line(0, 2, 15_000),
+        ]
+    }
+
+    #[tokio::test]
+    async fn shift_stamps_the_first_timestamped_record_with_the_start_time_and_keeps_every_distance(
+    ) {
+        let (stamps, before, after) = shifted(&spaced_lines(), Pace::Max).await;
+
+        let start = stamps[0].unwrap();
+        assert_started_between(start, before, after);
+        assert_eq!(
+            stamps,
+            vec![
+                Some(start),
+                Some(start + 1_000),
+                Some(start - 1_000),
+                Some(start + 5_000)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shift_stamps_do_not_depend_on_the_sending_speed() {
+        for pace in [Pace::Max, Pace::Rate(4.0), Pace::Speed(10.0)] {
+            let (stamps, before, after) = shifted(&spaced_lines(), pace).await;
+
+            let start = stamps[0].unwrap();
+            assert_started_between(start, before, after);
+            assert_eq!(
+                stamps,
+                vec![
+                    Some(start),
+                    Some(start + 1_000),
+                    Some(start - 1_000),
+                    Some(start + 5_000)
+                ],
+                "{pace:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shift_leaves_records_without_a_timestamp_alone_and_never_anchors_on_them() {
+        let lines = [
+            line_without_timestamp(0),
+            line(0, 1, 5_000),
+            line_without_timestamp(2),
+            line(0, 3, 6_000),
+        ];
+        let (stamps, before, after) = shifted(&lines, Pace::Max).await;
+
+        let start = stamps[1].unwrap();
+        assert_started_between(start, before, after);
+        assert_eq!(stamps, vec![None, Some(start), None, Some(start + 1_000)]);
+    }
+
+    #[tokio::test]
+    async fn shift_reads_a_recorded_zero_as_no_timestamp() {
+        let lines = [
+            line(0, 0, 0),
+            line(0, 1, 5_000),
+            line(0, 2, 0),
+            line(0, 3, 6_000),
+        ];
+        let (stamps, before, after) = shifted(&lines, Pace::Max).await;
+
+        let start = stamps[1].unwrap();
+        assert_started_between(start, before, after);
+        assert_eq!(stamps, vec![None, Some(start), None, Some(start + 1_000)]);
+    }
+
+    #[test]
+    fn time_shift_adds_the_distance_from_the_first_usable_timestamp_to_the_origin() {
+        let mut shift = TimeShift::new(1_000_000);
+
+        assert_eq!(shift.stamp(None), None);
+        assert_eq!(shift.stamp(Some(0)), None);
+        assert_eq!(shift.stamp(Some(5_000)), Some(1_000_000));
+        assert_eq!(shift.stamp(Some(7_500)), Some(1_002_500));
+        assert_eq!(shift.stamp(Some(4_000)), Some(999_000));
+        assert_eq!(shift.stamp(Some(0)), None);
+        assert_eq!(shift.stamp(None), None);
+    }
+
+    #[test]
+    fn time_shift_saturates_instead_of_overflowing() {
+        // The distance from 1 to the largest value does not fit the sum.
+        let mut shift = TimeShift::new(1_000);
+        assert_eq!(shift.stamp(Some(1)), Some(1_000));
+        assert_eq!(shift.stamp(Some(i64::MAX)), Some(i64::MAX));
+
+        // The distance from the largest value to the smallest is clamped.
+        let mut shift = TimeShift::new(1_000);
+        assert_eq!(shift.stamp(Some(i64::MAX)), Some(1_000));
+        assert_eq!(shift.stamp(Some(i64::MIN)), Some(i64::MIN + 1_000));
+
+        // The distance from the smallest value to an ordinary one is clamped.
+        let mut shift = TimeShift::new(1_000);
+        assert_eq!(shift.stamp(Some(i64::MIN)), Some(1_000));
+        assert_eq!(shift.stamp(Some(5)), Some(i64::MAX));
     }
 }

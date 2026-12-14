@@ -230,7 +230,7 @@ struct ReplayArgs {
     #[arg(long, value_enum, default_value_t, value_name = "MODE")]
     partition: PartitionMode,
 
-    /// Timestamp for each message: the recorded one, or the time of sending
+    /// Timestamp for each message: the recorded one, the time of sending, or the recorded ones moved to start now
     #[arg(long, value_enum, default_value_t, value_name = "MODE")]
     timestamps: TimestampMode,
 
@@ -271,6 +271,8 @@ enum TimestampMode {
     Original,
     /// The time the message is sent
     Now,
+    /// The recorded timestamps, moved so the first message in the file that has one gets the time the replay starts and the rest keep their distance from it, whatever the sending speed
+    Shift,
 }
 
 #[derive(Debug, Args)]
@@ -456,6 +458,7 @@ async fn run_replay(args: ReplayArgs, reporter: Reporter) -> anyhow::Result<Exit
         timestamps: match args.timestamps {
             TimestampMode::Original => Timestamps::Original,
             TimestampMode::Now => Timestamps::Now,
+            TimestampMode::Shift => Timestamps::Shift,
         },
         add_headers: args
             .add_headers
