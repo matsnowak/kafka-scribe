@@ -901,13 +901,16 @@ mod tests {
         let lines = [line(0, 0, 0), line(0, 1, 0), "{not json".to_owned()];
         let interrupt_at = Duration::from_secs(10);
         let started = Instant::now();
-        let err = replay(
-            input(&lines),
-            &mut sink,
-            &ReplayOptions::default(),
-            tokio::time::sleep(interrupt_at),
+        let options = ReplayOptions::default();
+        let shutdown = tokio::time::sleep(interrupt_at);
+        // Bounded, so that an interrupt nobody listens for fails here instead
+        // of waiting forever.
+        let err = tokio::time::timeout(
+            Duration::from_secs(60),
+            replay(input(&lines), &mut sink, &options, shutdown),
         )
         .await
+        .unwrap()
         .unwrap_err();
 
         // At once: the grace period is for a replay that was still sending.
