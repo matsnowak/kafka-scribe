@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one. A broker that bounds timestamps ahead of its clock refuses a fast replay
   of a long capture; see [Limits worth knowing](README.md#limits-worth-knowing).
 
+### Changed
+
+- `kscribe stats` shows value sizes of 1024 GiB and more in TiB, as the summary
+  of `capture` already did.
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a

@@ -10,10 +10,12 @@
 //! - [`record`]: the capture record and its lossless JSON Lines encoding.
 //! - [`capture`] and [`replay`]: the two pipelines, free of Kafka types.
 //! - [`stats`]: offline summary of a capture file.
+//! - [`human`]: numbers formatted for people.
 //! - [`kafka`]: the librdkafka adapters behind the pipelines.
 
 pub mod capture;
 pub mod filter;
+pub mod human;
 pub mod kafka;
 pub mod position;
 pub mod record;

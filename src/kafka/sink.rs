@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
@@ -14,7 +14,7 @@ use rdkafka::message::{Header as KafkaHeader, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer, PurgeConfig};
 
-use super::{describe, ClientOptions, QuietContext};
+use super::{describe, existing_partitions, ClientOptions, QuietContext};
 use crate::replay::{DeliveryReport, OutgoingRecord, RecordSink};
 
 /// Upper bound on records awaiting acknowledgement, which bounds memory when
@@ -76,17 +76,9 @@ impl KafkaSink {
             }
         };
         context.mark_connected();
-        let found = metadata.topics().iter().find(|t| t.name() == topic);
-        if let Some(error) = found.and_then(|t| t.error()) {
-            let code = RDKafkaErrorCode::from(error);
-            if code != RDKafkaErrorCode::UnknownTopicOrPartition {
-                bail!("cannot use topic `{topic}` on {}: {code}", client.brokers);
-            }
-        }
-        let partition_count = found
-            .filter(|t| t.error().is_none())
-            .map(|t| t.partitions().len())
-            .unwrap_or(0);
+        let partition_count = existing_partitions(&metadata, topic)
+            .map_err(|code| anyhow!("cannot use topic `{topic}` on {}: {code}", client.brokers))?
+            .len();
         if partition_count == 0 {
             bail!(
                 "topic `{topic}` does not exist on {}; create it first",
