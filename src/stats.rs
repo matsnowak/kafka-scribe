@@ -222,7 +222,7 @@ impl Stats {
                 bytes_min: self.bytes_min,
                 bytes_max: self.bytes_max,
                 bytes_mean: (self.value_count > 0)
-                    .then(|| self.bytes_total as f64 / self.value_count as f64),
+                    .then_some(self.bytes_total as f64 / self.value_count as f64),
             },
             headers,
         }
