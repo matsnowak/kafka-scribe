@@ -1337,8 +1337,14 @@ fn an_interrupted_replay_does_not_wait_for_its_idle_input() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Held open and never written to.
-    let input = child.stdin.take().unwrap();
+    // kscribe reads its input only once it handles signals. A blank line, which
+    // it skips, longer than any pipe buffer is written in full only after that,
+    // however slowly the process starts.
+    let mut input = child.stdin.take().unwrap();
+    let mut blank = vec![b' '; 2 << 20];
+    blank.push(b'\n');
+    input.write_all(&blank).unwrap();
+    // From here on the input is idle but open. Let kscribe catch up with it.
     thread::sleep(Duration::from_secs(1));
 
     let interrupted = Instant::now();
@@ -1477,12 +1483,15 @@ async fn second_interrupt_ends_a_capture_stuck_on_a_full_pipe() {
         .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
     let pid = child.id().to_string();
-    let _stdout = child.stdout.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
     let stderr = lines_of(child.stderr.take().unwrap());
     let send_int = || {
         Command::new("kill").args(["-INT", &pid]).status().unwrap();
     };
 
+    // The first byte shows that the capture runs, and so handles signals. Then
+    // give it time to fill the pipe.
+    std::io::Read::read_exact(&mut stdout, &mut [0]).unwrap();
     thread::sleep(Duration::from_secs(3));
     assert!(child.try_wait().unwrap().is_none(), "exited before SIGINT");
     send_int();
