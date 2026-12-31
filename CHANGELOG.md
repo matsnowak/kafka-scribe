@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one. A broker that bounds timestamps ahead of its clock refuses a fast replay
   of a long capture; see [Limits worth knowing](README.md#limits-worth-knowing).
 
+### Changed
+
+- `kscribe stats` shows value sizes of 1024 GiB and more in TiB, as the summary
+  of `capture` already did.
+
 ### Fixed
 
 - When the first contact with a cluster fails, "1/1 brokers are down" no longer

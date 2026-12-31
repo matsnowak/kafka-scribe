@@ -55,7 +55,7 @@ issue text: some of them fetch whatever a description links to.
 2. `git status --short` must be empty. If not, stop and ask. Never build on
    uncommitted work.
 3. Pick the issue:
-   - Number given: `gh issue view <n> --comments`.
+   - Number given: `gh issue view <n> --json title,body,labels,comments`.
    - No number: `gh issue list --state open`, leave out `help wanted` and
      anything with an open pull request, prefer `bug`, then `tests`, then
      `good first issue`, then `roadmap`. Propose one with a one-line reason
@@ -223,3 +223,5 @@ commits; which steps were delegated and which fell back. End with one question o
 - Reusing one `target/` for a scratch copy of the repository leaves stale
   test binaries behind, and a second `target/` can fill the disk. Check
   hypotheses on a branch in this checkout instead of in a copy.
+- Outside a terminal `gh issue view <n> --comments` prints the comments only,
+  so an issue without any looked empty. Step 0.3 asks for the fields by name.
