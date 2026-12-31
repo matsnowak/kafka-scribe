@@ -14,6 +14,7 @@ use base64::Engine;
 use serde::Serialize;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+use crate::human::{format_bytes, group_digits};
 use crate::position::{format_duration, format_millis};
 use crate::record::Record;
 
@@ -222,7 +223,7 @@ impl Stats {
                 bytes_min: self.bytes_min,
                 bytes_max: self.bytes_max,
                 bytes_mean: (self.value_count > 0)
-                    .then(|| self.bytes_total as f64 / self.value_count as f64),
+                    .then_some(self.bytes_total as f64 / self.value_count as f64),
             },
             headers,
         }
@@ -338,7 +339,7 @@ impl Report {
         let mut out = String::new();
         let label = |name: &str| format!("{name:<LABEL$}");
 
-        let _ = writeln!(out, "{}{}", label("messages"), group(self.messages));
+        let _ = writeln!(out, "{}{}", label("messages"), group_digits(self.messages));
         if self.messages == 0 {
             return out;
         }
@@ -359,19 +360,19 @@ impl Report {
             out,
             "{}{} distinct, {} null",
             label("keys"),
-            group(self.keys.distinct),
-            group(self.keys.null),
+            group_digits(self.keys.distinct),
+            group_digits(self.keys.null),
         );
 
         let v = &self.values;
-        let mut sizes = format!("{} total", human_bytes(v.bytes_total as f64));
+        let mut sizes = format!("{} total", format_bytes(v.bytes_total as f64));
         if let (Some(min), Some(mean), Some(max)) = (v.bytes_min, v.bytes_mean, v.bytes_max) {
             let _ = write!(
                 sizes,
                 ", {} min, {} mean, {} max",
-                human_bytes(min as f64),
-                human_bytes(mean),
-                human_bytes(max as f64),
+                format_bytes(min as f64),
+                format_bytes(mean),
+                format_bytes(max as f64),
             );
         }
         let _ = writeln!(
@@ -379,8 +380,8 @@ impl Report {
             "{}{}; {} tombstones, {} binary",
             label("values"),
             sizes,
-            group(v.tombstones),
-            group(v.binary),
+            group_digits(v.tombstones),
+            group_digits(v.binary),
         );
 
         if !self.partitions.is_empty() {
@@ -397,14 +398,14 @@ impl Report {
                     (Some(first), Some(last)) => format!("{first}..{last}"),
                     _ => "-".into(),
                 };
-                let mut gaps = group(p.missing_offsets);
+                let mut gaps = group_digits(p.missing_offsets);
                 if p.out_of_order {
                     gaps.push_str(" (out of order)");
                 }
                 rows.push([
                     p.topic.as_deref().map_or_else(|| "-".into(), printable),
                     p.partition.map_or_else(|| "-".into(), |n| n.to_string()),
-                    group(p.messages),
+                    group_digits(p.messages),
                     offsets,
                     gaps,
                 ]);
@@ -432,7 +433,7 @@ impl Report {
                 .keys
                 .top
                 .iter()
-                .map(|k| (printable(&k.key), group(k.count)))
+                .map(|k| (printable(&k.key), group_digits(k.count)))
                 .collect();
             push_counts(&mut out, &rows);
         }
@@ -442,7 +443,7 @@ impl Report {
             let rows: Vec<(String, String)> = self
                 .headers
                 .iter()
-                .map(|h| (printable(&h.key), group(h.messages)))
+                .map(|h| (printable(&h.key), group_digits(h.messages)))
                 .collect();
             push_counts(&mut out, &rows);
         }
@@ -474,35 +475,6 @@ fn push_counts(out: &mut String, rows: &[(String, String)]) {
     for (name, count) in rows {
         let _ = writeln!(out, "  {name:<name_width$}  {count:>count_width$}");
     }
-}
-
-/// Formats a count with comma thousands separators.
-fn group(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Formats a byte size with binary units; whole bytes below 1 KiB, one
-/// decimal above.
-fn human_bytes(bytes: f64) -> String {
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    if bytes < 1024.0 {
-        return format!("{bytes:.0} B");
-    }
-    let mut value = bytes;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
 }
 
 #[cfg(test)]
@@ -844,17 +816,5 @@ headers
         }
         assert!(json["time_range"]["first_rfc3339"].is_string());
         assert!(serde_json::to_string_pretty(&r).is_ok());
-    }
-
-    #[test]
-    fn number_formatting() {
-        assert_eq!(group(0), "0");
-        assert_eq!(group(999), "999");
-        assert_eq!(group(1_204), "1,204");
-        assert_eq!(group(1_234_567), "1,234,567");
-        assert_eq!(human_bytes(96.0), "96 B");
-        assert_eq!(human_bytes(1229.0), "1.2 KiB");
-        assert_eq!(human_bytes(1.5 * 1024.0 * 1024.0), "1.5 MiB");
-        assert_eq!(human_bytes(3.0 * 1024.0 * 1024.0 * 1024.0), "3.0 GiB");
     }
 }

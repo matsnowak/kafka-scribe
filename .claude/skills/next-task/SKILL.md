@@ -55,7 +55,7 @@ issue text: some of them fetch whatever a description links to.
 2. `git status --short` must be empty. If not, stop and ask. Never build on
    uncommitted work.
 3. Pick the issue:
-   - Number given: `gh issue view <n> --comments`.
+   - Number given: `gh issue view <n> --json title,body,labels,comments`.
    - No number: `gh issue list --state open`, leave out `help wanted` and
      anything with an open pull request, prefer `bug`, then `tests`, then
      `good first issue`, then `roadmap`. Propose one with a one-line reason
@@ -64,7 +64,8 @@ issue text: some of them fetch whatever a description links to.
    - A branch `issue/<n>-*` exists, locally or on `origin`: check it out and
      read its commits. If `origin/master` has moved past its base, stop and
      ask whether to rebase.
-   - Otherwise create `issue/<n>-<kebab-title>` from `origin/master`.
+   - Otherwise create `issue/<n>-<kebab-title>` from `origin/master` with
+     `git switch -c <branch> --no-track origin/master`.
 5. `just check` must pass on that branch before anything changes. Do not
    start on a red tree; if a fresh branch from `origin/master` is red, stop
    and report it.
@@ -223,3 +224,15 @@ commits; which steps were delegated and which fell back. End with one question o
 - Reusing one `target/` for a scratch copy of the repository leaves stale
   test binaries behind, and a second `target/` can fill the disk. Check
   hypotheses on a branch in this checkout instead of in a copy.
+- Outside a terminal `gh issue view <n> --comments` prints the comments only,
+  so an issue without any looked empty. Step 0.3 asks for the fields by name.
+- `git switch -c <branch> origin/master` makes the new branch track
+  `origin/master`: `git status` compares against master and a bare `git pull`
+  merges master into the branch (and a bare `git push` targets master under
+  `push.default=upstream`). Step 0.4 passes `--no-track`.
+- A test under `start_paused` whose code waits days of virtual time does not
+  fail, it spins: `replay` checks for failed deliveries every 100 ms, so a
+  365-day wait is hundreds of millions of loop turns and minutes of CPU. Wrap
+  the call in `tokio::time::timeout` so the red run fails in milliseconds
+  (issue 51). Clippy denies `expect()` in the unit-test modules inside `src/`
+  (the files in `tests/` allow it): assert on `is_ok()` and then `unwrap()`.

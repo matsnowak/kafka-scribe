@@ -38,6 +38,7 @@ toolchain, perl, make) and takes a few minutes.
   `RecordSource` / `RecordSink`. They must not import `rdkafka`.
 - `src/kafka/`: the only code that imports `rdkafka` (`source.rs`, `sink.rs`).
 - `src/stats.rs`: offline summary of a capture.
+- `src/human.rs`: counts and byte sizes formatted for people.
 - `src/position.rs`, `src/filter.rs`: `--from`/`--until` grammar, capture filters.
 - `src/cli.rs`, `src/main.rs`: argument parsing, I/O, exit codes (binary only).
 - `tests/e2e.rs`: `#[ignore]`d tests that drive the binary against real Kafka.

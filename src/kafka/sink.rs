@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
@@ -14,7 +14,7 @@ use rdkafka::message::{Header as KafkaHeader, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer, PurgeConfig};
 
-use super::{describe, ClientOptions, QuietContext};
+use super::{describe, existing_partitions, ClientOptions, QuietContext};
 use crate::replay::{DeliveryReport, OutgoingRecord, RecordSink};
 
 /// Upper bound on records awaiting acknowledgement, which bounds memory when
@@ -76,17 +76,9 @@ impl KafkaSink {
             }
         };
         context.mark_connected();
-        let found = metadata.topics().iter().find(|t| t.name() == topic);
-        if let Some(error) = found.and_then(|t| t.error()) {
-            let code = RDKafkaErrorCode::from(error);
-            if code != RDKafkaErrorCode::UnknownTopicOrPartition {
-                bail!("cannot use topic `{topic}` on {}: {code}", client.brokers);
-            }
-        }
-        let partition_count = found
-            .filter(|t| t.error().is_none())
-            .map(|t| t.partitions().len())
-            .unwrap_or(0);
+        let partition_count = existing_partitions(&metadata, topic)
+            .map_err(|code| anyhow!("cannot use topic `{topic}` on {}: {code}", client.brokers))?
+            .len();
         if partition_count == 0 {
             bail!(
                 "topic `{topic}` does not exist on {}; create it first",
@@ -230,5 +222,147 @@ impl RecordSink for KafkaSink {
             }
         }
         Ok(self.report.clone())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::producer::DefaultProducerContext;
+    use tokio::time::timeout;
+
+    const TOPIC: &str = "orders";
+    /// Long enough for the mock cluster to do anything it is going to do.
+    const SETTLED: Duration = Duration::from_secs(30);
+    /// How long a `send` that should be waiting is watched.
+    const WATCHED: Duration = Duration::from_millis(300);
+
+    /// A broker inside this process, with one topic of `partitions` partitions.
+    fn cluster(partitions: i32) -> MockCluster<'static, DefaultProducerContext> {
+        let cluster = MockCluster::new(1).unwrap();
+        cluster.create_topic(TOPIC, partitions, 1).unwrap();
+        cluster
+    }
+
+    fn connect(
+        cluster: &MockCluster<'static, DefaultProducerContext>,
+        properties: &[(&str, &str)],
+    ) -> KafkaSink {
+        let client = ClientOptions {
+            brokers: cluster.bootstrap_servers(),
+            properties: properties
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            timeout: Duration::from_secs(10),
+        };
+        KafkaSink::connect(&client, TOPIC).unwrap()
+    }
+
+    fn record(partition: Option<i32>) -> OutgoingRecord {
+        OutgoingRecord {
+            partition,
+            timestamp: None,
+            key: None,
+            value: Some(b"v".to_vec()),
+            headers: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partition_the_topic_does_not_have_is_refused_before_anything_is_queued() {
+        let cluster = cluster(2);
+        let mut sink = connect(&cluster, &[]);
+        assert_eq!(sink.partition_count(), 2);
+
+        for outside in [2, i32::MAX, -1] {
+            let error = sink.send(record(Some(outside))).await.unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("partition {outside}"))
+                    && message.contains("`orders` has only 2")
+                    && message.contains("--partition key"),
+                "{message}"
+            );
+        }
+        assert_eq!(sink.in_flight.len(), 0);
+
+        // Both ends of the range, and a record left to the partitioner.
+        for inside in [Some(0), Some(1), None] {
+            sink.send(record(inside)).await.unwrap();
+        }
+        let report = timeout(SETTLED, sink.finish()).await.unwrap().unwrap();
+        assert_eq!(
+            report,
+            DeliveryReport {
+                delivered: 3,
+                ..DeliveryReport::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_client_queue_is_waited_out_and_loses_nothing() {
+        let cluster = cluster(1);
+        // The client library itself holds one record at a time.
+        let mut sink = connect(&cluster, &[("queue.buffering.max.messages", "1")]);
+
+        // Nothing leaves the queue while the broker is away.
+        cluster.broker_down(1).unwrap();
+        sink.send(record(Some(0))).await.unwrap();
+        {
+            let second = sink.send(record(Some(0)));
+            tokio::pin!(second);
+            assert!(
+                timeout(WATCHED, &mut second).await.is_err(),
+                "the queue is full, so the second record has to wait"
+            );
+            cluster.broker_up(1).unwrap();
+            timeout(SETTLED, second).await.unwrap().unwrap();
+        }
+
+        let report = timeout(SETTLED, sink.finish()).await.unwrap().unwrap();
+        assert_eq!(
+            report,
+            DeliveryReport {
+                delivered: 2,
+                ..DeliveryReport::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn records_awaiting_acknowledgement_are_bounded() {
+        let cluster = cluster(1);
+        let mut sink = connect(&cluster, &[]);
+
+        // Nothing is acknowledged while the broker is away.
+        cluster.broker_down(1).unwrap();
+        for _ in 0..MAX_IN_FLIGHT {
+            sink.send(record(Some(0))).await.unwrap();
+        }
+        assert_eq!(sink.in_flight.len(), MAX_IN_FLIGHT);
+        {
+            let one_more = sink.send(record(Some(0)));
+            tokio::pin!(one_more);
+            assert!(
+                timeout(WATCHED, &mut one_more).await.is_err(),
+                "a record over the bound has to wait for an acknowledgement"
+            );
+            cluster.broker_up(1).unwrap();
+            timeout(SETTLED, one_more).await.unwrap().unwrap();
+        }
+        assert!(sink.in_flight.len() <= MAX_IN_FLIGHT);
+
+        let report = timeout(SETTLED, sink.finish()).await.unwrap().unwrap();
+        assert_eq!(
+            report,
+            DeliveryReport {
+                delivered: MAX_IN_FLIGHT as u64 + 1,
+                ..DeliveryReport::default()
+            }
+        );
     }
 }

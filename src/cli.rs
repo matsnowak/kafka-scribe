@@ -9,6 +9,7 @@ use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use kafka_scribe::capture::{capture, CaptureEnd, CaptureOptions};
 use kafka_scribe::filter::{parse_key_value, Filter};
+use kafka_scribe::human::{format_bytes, group_digits};
 use kafka_scribe::kafka::sink::KafkaSink;
 use kafka_scribe::kafka::source::{KafkaSource, SourceOptions};
 use kafka_scribe::kafka::{load_properties_file, ClientOptions};
@@ -425,7 +426,7 @@ async fn run_capture(args: CaptureArgs, reporter: Reporter) -> anyhow::Result<Ex
     if let Some(destination) = destination {
         line.push_str(&format!(
             " -> {destination} ({})",
-            format_bytes(summary.bytes)
+            format_bytes(summary.bytes as f64)
         ));
     }
     if !options.filter.is_empty() {
@@ -762,33 +763,6 @@ fn plural(count: u64, noun: &str) -> String {
     format!("{} {noun}{suffix}", group_digits(count))
 }
 
-/// `1234567` as `1,234,567`.
-fn group_digits(number: u64) -> String {
-    let digits = number.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
-}
-
 fn format_elapsed(elapsed: Duration) -> String {
     if elapsed < Duration::from_secs(1) {
         format!("{}ms", elapsed.as_millis())
@@ -848,16 +822,9 @@ mod tests {
     }
 
     #[test]
-    fn number_and_size_formatting() {
-        assert_eq!(group_digits(0), "0");
-        assert_eq!(group_digits(999), "999");
-        assert_eq!(group_digits(1_000), "1,000");
-        assert_eq!(group_digits(1_234_567), "1,234,567");
+    fn plural_and_elapsed_formatting() {
         assert_eq!(plural(1, "message"), "1 message");
         assert_eq!(plural(2, "message"), "2 messages");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_elapsed(Duration::from_millis(420)), "420ms");
         assert_eq!(format_elapsed(Duration::from_millis(2_500)), "2.5s");
         assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 5s");

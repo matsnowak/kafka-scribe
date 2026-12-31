@@ -43,23 +43,30 @@ fn numbered_lines(n: usize) -> Vec<String> {
 #[cfg(unix)]
 #[test]
 fn interrupting_a_paced_dry_run_exits_130() {
+    use std::io::Write;
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
-    let dir = TempDir::new().unwrap();
-    let file = write_capture(dir.path(), "big.jsonl", &numbered_lines(100));
-    let child = command(&["replay", &file, "--dry-run", "--topic", "t", "--rate", "1"])
-        .stdin(Stdio::null())
+    let mut child = command(&["replay", "-", "--dry-run", "--topic", "t", "--rate", "1"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let pid = child.id().to_string();
 
-    // Let it send a couple of records, then interrupt it.
-    thread::sleep(Duration::from_secs(1));
+    // kscribe reads its input only once it handles signals. A blank line, which
+    // it skips, longer than any pipe buffer is written in full only after that,
+    // however slowly the process starts.
+    let mut input = child.stdin.take().unwrap();
+    let mut blank = vec![b' '; 2 << 20];
+    blank.push(b'\n');
+    input.write_all(&blank).unwrap();
+    // At one record per second these would take over a minute and a half.
+    let records = numbered_lines(100).join("\n") + "\n";
+    input.write_all(records.as_bytes()).unwrap();
     Command::new("kill").args(["-INT", &pid]).status().unwrap();
 
     let (tx, rx) = mpsc::channel();
