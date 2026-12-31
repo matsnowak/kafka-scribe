@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one. A broker that bounds timestamps ahead of its clock refuses a fast replay
   of a long capture; see [Limits worth knowing](README.md#limits-worth-knowing).
 
+### Fixed
+
+- When the first contact with a cluster fails, "1/1 brokers are down" no longer
+  hides the cause librdkafka reported before it, such as a rejected password.
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a
