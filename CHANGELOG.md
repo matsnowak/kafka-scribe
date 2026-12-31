@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kscribe stats` shows value sizes of 1024 GiB and more in TiB, as the summary
   of `capture` already did.
 
+### Fixed
+
+- When the first contact with a cluster fails, "1/1 brokers are down" no longer
+  hides the cause librdkafka reported before it, such as a rejected password.
+
 ## [0.1.0] - 2026-12-09
 
 First release. The prototype that lived in this repository was replaced by a
