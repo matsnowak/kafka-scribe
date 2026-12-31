@@ -18,6 +18,7 @@ use anyhow::Context;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::metadata::Metadata;
 use rdkafka::{ClientConfig, ClientContext};
 
 /// How to reach the cluster.
@@ -156,6 +157,22 @@ impl ConsumerContext for QuietContext {}
 /// an error chain is printed, so the chain is cut here.
 pub(crate) fn describe(error: &KafkaError) -> anyhow::Error {
     anyhow::anyhow!("{error}")
+}
+
+/// The partitions of `topic` according to `metadata`; empty when the topic does
+/// not exist. An error is the reason the cluster gave for not describing it.
+pub(crate) fn existing_partitions(
+    metadata: &Metadata,
+    topic: &str,
+) -> Result<Vec<i32>, RDKafkaErrorCode> {
+    let Some(found) = metadata.topics().iter().find(|t| t.name() == topic) else {
+        return Ok(Vec::new());
+    };
+    match found.error().map(RDKafkaErrorCode::from) {
+        None => Ok(found.partitions().iter().map(|p| p.id()).collect()),
+        Some(RDKafkaErrorCode::UnknownTopicOrPartition) => Ok(Vec::new()),
+        Some(code) => Err(code),
+    }
 }
 
 thread_local! {
