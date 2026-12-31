@@ -24,7 +24,7 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::message::{Header as KafkaHeader, OwnedHeaders};
+use rdkafka::message::{Header as KafkaHeader, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use tempfile::TempDir;
 
@@ -65,13 +65,17 @@ fn topic_name(label: &str) -> String {
     )
 }
 
-/// Creates a topic with a unique name.
+/// Creates a topic with a unique name, which never expires records by time.
+///
+/// `BASE_TS` is years ago, so under a broker's default retention every record
+/// has expired when it arrives and is deleted at the next retention check.
 async fn new_topic(label: &str, partitions: i32) -> String {
     let name = topic_name(label);
     let admin: AdminClient<DefaultClientContext> = client_config().create().unwrap();
     let results = admin
         .create_topics(
-            &[NewTopic::new(&name, partitions, TopicReplication::Fixed(1))],
+            &[NewTopic::new(&name, partitions, TopicReplication::Fixed(1))
+                .set("retention.ms", "-1")],
             &AdminOptions::new(),
         )
         .await
@@ -846,6 +850,98 @@ async fn transaction_markers_and_aborted_records_are_not_reported_as_missing() {
     }
 }
 
+/// The offsets a plain consumer finds in partition 0 of `topic`.
+fn readable_offsets(topic: &str) -> Vec<i64> {
+    let consumer: BaseConsumer = client_config()
+        .set("group.id", "e2e-meta")
+        .set("enable.auto.commit", "false")
+        .set("enable.partition.eof", "true")
+        .create()
+        .unwrap();
+    let mut assignment = rdkafka::TopicPartitionList::new();
+    assignment
+        .add_partition_offset(topic, 0, rdkafka::Offset::Beginning)
+        .unwrap();
+    consumer.assign(&assignment).unwrap();
+    let mut offsets = Vec::new();
+    loop {
+        match consumer.poll(Duration::from_secs(10)) {
+            Some(Ok(message)) => offsets.push(message.offset()),
+            Some(Err(rdkafka::error::KafkaError::PartitionEOF(_))) => return offsets,
+            Some(Err(error)) => panic!("reading {topic}: {error}"),
+            None => panic!("reading {topic}: no end of partition"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Kafka: just e2e"]
+async fn a_compacted_topic_is_captured_with_its_offsets_and_without_warnings() {
+    // Every record starts a segment of its own, and only the last segment is
+    // exempt from compaction.
+    let topic = new_compacted_topic(
+        "compacted",
+        &[
+            ("segment.ms", "1"),
+            ("min.cleanable.dirty.ratio", "0.01"),
+            ("min.compaction.lag.ms", "0"),
+        ],
+    )
+    .await;
+    let at = |offset: i64| BASE_TS + offset * 1_000;
+    for (offset, key) in (0..).zip(["a", "b", "c", "c", "a", "d"]) {
+        let value = format!("{key}{offset}");
+        produce(&topic, &[Msg::text(0, at(offset), key, &value)]).await;
+    }
+    // Offsets 0 and 2 are superseded. The broker looks for work every fifteen
+    // seconds.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let offsets = readable_offsets(&topic);
+        if offsets == [1, 3, 4, 5] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never compacted; still holds offsets {offsets:?}"
+        );
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    let dir = TempDir::new().unwrap();
+    // Stopping at offset 3 leaves a range whose last offset is a gap.
+    let until = at(3).to_string();
+    for (name, extra, expected) in [
+        (
+            "all.jsonl",
+            vec![],
+            vec![(1, "b1"), (3, "c3"), (4, "a4"), (5, "d5")],
+        ),
+        ("until.jsonl", vec!["--until", &until], vec![(1, "b1")]),
+    ] {
+        let file = dir.path().join(name);
+        let mut args = vec!["capture", &topic, "-o", path_str(&file)];
+        args.extend(extra);
+        let outcome = run(&args);
+        outcome.assert_success();
+        let records = read_capture(&file);
+        let captured: Vec<_> = records
+            .iter()
+            .map(|r| {
+                let value = std::str::from_utf8(r.value.as_deref().unwrap()).unwrap();
+                (r.offset.unwrap(), value)
+            })
+            .collect();
+        assert_eq!(captured, expected, "{name}");
+        // Compaction is not a loss, so nothing may be reported as unread.
+        assert!(
+            !outcome.stderr.contains("ended at offset") && !outcome.stderr.contains("WARN"),
+            "{name}: {}",
+            outcome.stderr
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7-8. Output handling
 // ---------------------------------------------------------------------------
@@ -1237,19 +1333,19 @@ async fn invalid_line_fails_naming_the_line_after_delivering_earlier_records() {
 }
 
 /// Creates a single-partition compacted topic, which refuses records without
-/// a key.
-async fn new_compacted_topic(label: &str) -> String {
+/// a key, with `extra` topic settings.
+async fn new_compacted_topic(label: &str, extra: &[(&str, &str)]) -> String {
     let name = topic_name(label);
     let admin: AdminClient<DefaultClientContext> = client_config().create().unwrap();
-    let results =
-        admin
-            .create_topics(
-                &[NewTopic::new(&name, 1, TopicReplication::Fixed(1))
-                    .set("cleanup.policy", "compact")],
-                &AdminOptions::new(),
-            )
-            .await
-            .unwrap();
+    let mut topic =
+        NewTopic::new(&name, 1, TopicReplication::Fixed(1)).set("cleanup.policy", "compact");
+    for (key, value) in extra {
+        topic = topic.set(key, value);
+    }
+    let results = admin
+        .create_topics(&[topic], &AdminOptions::new())
+        .await
+        .unwrap();
     for result in results {
         if let Err((topic, code)) = result {
             panic!("creating topic {topic}: {code}");
@@ -1262,7 +1358,7 @@ async fn new_compacted_topic(label: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Kafka: just e2e"]
 async fn a_record_the_broker_rejects_is_not_followed_by_later_ones() {
-    let target = new_compacted_topic("rejected").await;
+    let target = new_compacted_topic("rejected", &[]).await;
     let dir = TempDir::new().unwrap();
     // The third record has no key, which a compacted topic refuses.
     let input = write_file(
