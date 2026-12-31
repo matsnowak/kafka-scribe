@@ -65,13 +65,17 @@ fn topic_name(label: &str) -> String {
     )
 }
 
-/// Creates a topic with a unique name.
+/// Creates a topic with a unique name, which never expires records by time.
+///
+/// `BASE_TS` is years ago, so under a broker's default retention every record
+/// has expired when it arrives and is deleted at the next retention check.
 async fn new_topic(label: &str, partitions: i32) -> String {
     let name = topic_name(label);
     let admin: AdminClient<DefaultClientContext> = client_config().create().unwrap();
     let results = admin
         .create_topics(
-            &[NewTopic::new(&name, partitions, TopicReplication::Fixed(1))],
+            &[NewTopic::new(&name, partitions, TopicReplication::Fixed(1))
+                .set("retention.ms", "-1")],
             &AdminOptions::new(),
         )
         .await

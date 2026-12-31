@@ -108,12 +108,16 @@ fn topic_name(label: &str) -> String {
 }
 
 /// Creates a one-partition topic as `admin` and waits until it has a leader.
+///
+/// The topic never expires records by time: `BASE_TS` is years ago, so under
+/// a broker's default retention every record has expired when it arrives and
+/// is deleted at the next retention check.
 async fn new_topic(label: &str) -> String {
     let name = topic_name(label);
     let admin: AdminClient<DefaultClientContext> = admin_config().create().unwrap();
     let results = admin
         .create_topics(
-            &[NewTopic::new(&name, 1, TopicReplication::Fixed(1))],
+            &[NewTopic::new(&name, 1, TopicReplication::Fixed(1)).set("retention.ms", "-1")],
             &AdminOptions::new(),
         )
         .await
