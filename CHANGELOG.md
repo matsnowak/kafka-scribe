@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When the first contact with a cluster fails, "1/1 brokers are down" no longer
   hides the cause librdkafka reported before it, such as a rejected password.
+- `kscribe replay --speed` no longer stalls when the first record that has a
+  timestamp is stamped 0. A recorded 0 means "not set", so it is now sent
+  without waiting and the timeline starts at the first real timestamp. Before,
+  the next record waited for its whole epoch value divided by the speed, up to
+  365 days (#51).
 
 ## [0.1.0] - 2026-12-09
 
