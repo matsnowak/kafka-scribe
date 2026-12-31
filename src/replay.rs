@@ -965,6 +965,40 @@ mod tests {
         assert_eq!(summary.report.failed, 3);
     }
 
+    /// An input that ends in an error leaves records to settle. Ctrl-C gives up
+    /// on them, and the error still says what went wrong and what was lost.
+    #[tokio::test(start_paused = true)]
+    async fn interrupt_while_settling_after_an_error_gives_up_and_keeps_the_error() {
+        let mut sink = StuckSink::default();
+        let lines = [line(0, 0, 0), line(0, 1, 0), "{not json".to_owned()];
+        let interrupt_at = Duration::from_secs(10);
+        let started = Instant::now();
+        let options = ReplayOptions::default();
+        let shutdown = tokio::time::sleep(interrupt_at);
+        // Bounded, so that an interrupt nobody listens for fails here instead
+        // of waiting forever.
+        let err = tokio::time::timeout(
+            Duration::from_secs(60),
+            replay(input(&lines), &mut sink, &options, shutdown),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+
+        // At once: the grace period is for a replay that was still sending.
+        assert_eq!(started.elapsed(), interrupt_at);
+        assert!(sink.aborted);
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("line 3 is not a capture record"),
+            "{message}"
+        );
+        assert!(
+            message.contains("replay stopped after 0 delivered and 2 failed"),
+            "{message}"
+        );
+    }
+
     // -- --timestamps shift -----------------------------------------------------
 
     fn now_ms() -> i64 {

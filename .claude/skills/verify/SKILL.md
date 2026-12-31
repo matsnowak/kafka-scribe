@@ -151,4 +151,12 @@ verbatim for failures.
   Every helper that talks to a group coordinator (listing groups, reading
   committed offsets) fails for the first seconds with `NotCoordinator` or
   `CoordinatorLoadInProgress` and must retry; a warmed-up broker hides that.
-
+- Records stamped with a fixed old time expire on arrival under a broker's
+  default 7-day retention, and the broker deletes them at its next check
+  (about 30 s after it starts, then every 5 minutes). The suite then failed
+  now and then with a correct capture of 0 records. A test helper that
+  creates a topic sets `retention.ms=-1`, unless the topic is only compacted,
+  which has no time retention. To see such a failure on purpose, start the
+  broker with `KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS=1000` and
+  `KAFKA_LOG_INITIAL_TASK_DELAY_MS=1000`, and look for `due to log retention
+  time` in its log.

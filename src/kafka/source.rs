@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Headers, Message};
@@ -19,7 +19,7 @@ use rdkafka::metadata::Metadata;
 use rdkafka::{Offset, TopicPartitionList};
 
 use super::bounds::{Bounds, Verdict};
-use super::{catch_quietly, describe, ClientOptions, QuietContext};
+use super::{catch_quietly, describe, existing_partitions, ClientOptions, QuietContext};
 use crate::capture::RecordSource;
 use crate::position::Position;
 use crate::record::{Header, Record};
@@ -48,13 +48,6 @@ pub struct PartitionPlan {
     pub start: i64,
     /// Offset to stop before; `None` when following.
     pub stop: Option<i64>,
-}
-
-impl PartitionPlan {
-    /// Messages in range, counting offsets that compaction may have removed.
-    pub fn span(&self) -> Option<i64> {
-        self.stop.map(|stop| (stop - self.start).max(0))
-    }
 }
 
 /// A topic, or a slice of it, as a stream of records.
@@ -305,17 +298,10 @@ fn resolve_partitions(
     options: &SourceOptions,
 ) -> anyhow::Result<Vec<i32>> {
     let topic = options.topic.as_str();
-    let found = metadata.topics().iter().find(|t| t.name() == topic);
-    if let Some(error) = found.and_then(|t| t.error()) {
-        let code = RDKafkaErrorCode::from(error);
-        if code != RDKafkaErrorCode::UnknownTopicOrPartition {
-            bail!("cannot read topic `{topic}` on {}: {code}", client.brokers);
-        }
-    }
-    let existing: BTreeSet<i32> = found
-        .filter(|t| t.error().is_none())
-        .map(|t| t.partitions().iter().map(|p| p.id()).collect())
-        .unwrap_or_default();
+    let existing: BTreeSet<i32> = existing_partitions(metadata, topic)
+        .map_err(|code| anyhow!("cannot read topic `{topic}` on {}: {code}", client.brokers))?
+        .into_iter()
+        .collect();
     if existing.is_empty() {
         bail!("topic `{topic}` does not exist on {}", client.brokers);
     }

@@ -18,6 +18,7 @@ use anyhow::Context;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::metadata::Metadata;
 use rdkafka::{ClientConfig, ClientContext};
 
 /// How to reach the cluster.
@@ -76,7 +77,8 @@ pub(crate) struct QuietContext {
 struct ContextState {
     /// Set once the cluster has answered a metadata request.
     connected: AtomicBool,
-    /// The most recent error notice from librdkafka.
+    /// The most recent error notice from librdkafka that names a cause, or a
+    /// generic one when no other has arrived.
     last_error: Mutex<Option<String>>,
 }
 
@@ -141,8 +143,13 @@ impl ClientContext for QuietContext {
             tracing::warn!(target: "librdkafka", "{reason}");
         } else {
             tracing::debug!(target: "librdkafka", "{reason}");
+            // "1/1 brokers are down" follows the notice that says why the
+            // last broker failed, and must not hide it.
+            let generic = error.rdkafka_error_code() == Some(RDKafkaErrorCode::AllBrokersDown);
             if let Ok(mut last) = self.state.last_error.lock() {
-                *last = Some(reason.to_owned());
+                if last.is_none() || !generic {
+                    *last = Some(reason.to_owned());
+                }
             }
         }
     }
@@ -156,6 +163,22 @@ impl ConsumerContext for QuietContext {}
 /// an error chain is printed, so the chain is cut here.
 pub(crate) fn describe(error: &KafkaError) -> anyhow::Error {
     anyhow::anyhow!("{error}")
+}
+
+/// The partitions of `topic` according to `metadata`; empty when the topic does
+/// not exist. An error is the reason the cluster gave for not describing it.
+pub(crate) fn existing_partitions(
+    metadata: &Metadata,
+    topic: &str,
+) -> Result<Vec<i32>, RDKafkaErrorCode> {
+    let Some(found) = metadata.topics().iter().find(|t| t.name() == topic) else {
+        return Ok(Vec::new());
+    };
+    match found.error().map(RDKafkaErrorCode::from) {
+        None => Ok(found.partitions().iter().map(|p| p.id()).collect()),
+        Some(RDKafkaErrorCode::UnknownTopicOrPartition) => Ok(Vec::new()),
+        Some(code) => Err(code),
+    }
 }
 
 thread_local! {
@@ -247,6 +270,43 @@ mod tests {
             explained,
             "cannot reach the cluster at k:9092: SASL authentication error: \
              Invalid username or password"
+        );
+    }
+
+    #[test]
+    fn a_generic_notice_never_hides_the_specific_one() {
+        let transport = KafkaError::MetadataFetch(RDKafkaErrorCode::BrokerTransportFailure);
+        let all_down = || KafkaError::Global(RDKafkaErrorCode::AllBrokersDown);
+        let context = QuietContext::default();
+
+        // The order librdkafka uses: why the broker failed, then that it was
+        // the last one.
+        context.error(
+            KafkaError::Global(RDKafkaErrorCode::Authentication),
+            "SASL authentication error: Invalid username or password",
+        );
+        context.error(all_down(), "1/1 brokers are down");
+        assert_eq!(
+            format!("{:#}", context.unreachable("k:9092", &transport)),
+            "cannot reach the cluster at k:9092: SASL authentication error: \
+             Invalid username or password"
+        );
+
+        // Alone, the generic notice is still better than nothing, and a
+        // specific one that follows replaces it.
+        context.error(all_down(), "1/1 brokers are down");
+        assert_eq!(
+            format!("{:#}", context.unreachable("k:9092", &transport)),
+            "cannot reach the cluster at k:9092: 1/1 brokers are down"
+        );
+        context.error(all_down(), "1/1 brokers are down");
+        context.error(
+            KafkaError::Global(RDKafkaErrorCode::BrokerTransportFailure),
+            "Connection refused",
+        );
+        assert_eq!(
+            format!("{:#}", context.unreachable("k:9092", &transport)),
+            "cannot reach the cluster at k:9092: Connection refused"
         );
     }
 
