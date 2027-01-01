@@ -160,3 +160,10 @@ verbatim for failures.
   broker with `KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS=1000` and
   `KAFKA_LOG_INITIAL_TASK_DELAY_MS=1000`, and look for `due to log retention
   time` in its log.
+- `kafka-acls.sh` returns before the broker enforces the ACL. An idle broker
+  hides it, because the tool takes longer to exit than the broker to catch up;
+  a broker busy creating topics was up to 1.3 s late, and the secured suite
+  failed with `TopicAuthorizationFailed`. A helper that changes the cluster
+  waits until a client signed in as the affected user sees the effect. To see
+  such a failure on purpose, create a 100-partition topic every half second on
+  the same broker while the suite runs.

@@ -29,7 +29,9 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::{Offset, TopicPartitionList};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -150,11 +152,14 @@ async fn new_topic(label: &str) -> String {
     }
 }
 
-/// Adds ACLs with `kafka-acls.sh` inside the container.
+/// Adds ACLs with `kafka-acls.sh` inside the container and waits until the
+/// broker enforces them.
 ///
 /// The client library in use cannot create ACLs, so this goes through the
-/// broker's own tool on its unauthenticated in-container listener.
-fn acl(user: &str, topic: &str, operations: &[&str]) {
+/// broker's own tool on its unauthenticated in-container listener. The tool
+/// returns when the controller has accepted the ACLs; the broker applies them
+/// after that, more than a second later when it is busy.
+async fn acl(user: &str, topic: &str, operations: &[&str]) {
     let compose = Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.secured.yml");
     let mut command = Command::new("docker");
     command
@@ -184,6 +189,77 @@ fn acl(user: &str, topic: &str, operations: &[&str]) {
         "kafka-acls.sh failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for operation in operations {
+        while let Err(error) = try_operation(user, topic, operation).await {
+            assert!(
+                Instant::now() < deadline,
+                "{user} never got {operation} on {topic}: {error}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Performs `operation` on `topic` as `user`, leaving the topic unchanged.
+async fn try_operation(user: &str, topic: &str, operation: &str) -> KafkaResult<()> {
+    let mut config = client_config_as(user, &password(user));
+    match operation {
+        "Describe" => {
+            let consumer: BaseConsumer = config.create()?;
+            let metadata = consumer.fetch_metadata(Some(topic), Duration::from_secs(10))?;
+            match metadata.topics().iter().find_map(|t| t.error()) {
+                Some(error) => Err(KafkaError::MetadataFetch(error.into())),
+                None => Ok(()),
+            }
+        }
+        "Read" => {
+            let consumer: BaseConsumer = config
+                .set("group.id", "sec-acl")
+                .set("enable.auto.commit", "false")
+                .set("enable.partition.eof", "true")
+                .create()?;
+            let mut start = TopicPartitionList::new();
+            start.add_partition_offset(topic, 0, Offset::Offset(0))?;
+            consumer.assign(&start)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match consumer.poll(Duration::from_millis(100)) {
+                    // No test grants a group, and reading does not need one.
+                    None
+                    | Some(Err(KafkaError::MessageConsumption(
+                        RDKafkaErrorCode::GroupAuthorizationFailed,
+                    ))) => {}
+                    Some(Ok(_) | Err(KafkaError::PartitionEOF(_))) => return Ok(()),
+                    Some(Err(error)) => return Err(error),
+                }
+            }
+            Err(KafkaError::MessageConsumption(
+                RDKafkaErrorCode::OperationTimedOut,
+            ))
+        }
+        // The broker checks the permission before the size, so refusing this
+        // record for its size (over the default 1 MiB) means Write is allowed.
+        "Write" => {
+            let producer: FutureProducer = config
+                .set("message.max.bytes", "2000000")
+                .set("message.timeout.ms", "10000")
+                .create()?;
+            let payload = vec![0; 1_500_000];
+            let record = FutureRecord::<(), _>::to(topic)
+                .partition(0)
+                .payload(&payload);
+            match producer.send(record, Duration::from_secs(10)).await {
+                Err((KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge), _)) => {
+                    Ok(())
+                }
+                Err((error, _)) => Err(error),
+                Ok(_) => panic!("the broker stored the record that only checks for Write"),
+            }
+        }
+        other => panic!("no check for operation {other}"),
+    }
 }
 
 /// Produces records numbered `first..first + n` to partition 0 as `admin`.
@@ -351,7 +427,7 @@ fn write_capture_file(dir: &TempDir, n: i64) -> PathBuf {
 async fn topic_acls_alone_are_enough_to_capture() {
     let topic = new_topic("capture").await;
     produce(&topic, 0, 5).await;
-    acl("reader", &topic, &["Describe", "Read"]);
+    acl("reader", &topic, &["Describe", "Read"]).await;
     let dir = TempDir::new().unwrap();
 
     let (outcome, file) = capture(&dir, "a", &topic, &sasl_args("reader", &password("reader")));
@@ -393,7 +469,7 @@ async fn topic_acls_alone_are_enough_to_capture() {
 async fn follow_with_topic_acls_alone_receives_new_records_and_stops_on_sigint() {
     let topic = new_topic("follow").await;
     produce(&topic, 0, 2).await;
-    acl("reader", &topic, &["Describe", "Read"]);
+    acl("reader", &topic, &["Describe", "Read"]).await;
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("follow.jsonl");
 
@@ -516,7 +592,7 @@ async fn a_wrong_password_fails_promptly_and_says_authentication() {
 #[ignore = "needs the secured broker: just e2e-secured"]
 async fn topic_acls_alone_are_enough_to_replay() {
     let topic = new_topic("replay").await;
-    acl("writer", &topic, &["Describe", "Write"]);
+    acl("writer", &topic, &["Describe", "Write"]).await;
     let dir = TempDir::new().unwrap();
     let input = write_capture_file(&dir, 4);
 
@@ -544,7 +620,7 @@ async fn topic_acls_alone_are_enough_to_replay() {
 #[ignore = "needs the secured broker: just e2e-secured"]
 async fn replay_without_write_permission_fails_and_writes_nothing() {
     let topic = new_topic("nowrite").await;
-    acl("reader", &topic, &["Describe", "Read"]);
+    acl("reader", &topic, &["Describe", "Read"]).await;
     let dir = TempDir::new().unwrap();
     let input = write_capture_file(&dir, 3);
 
